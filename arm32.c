@@ -759,6 +759,117 @@ static int wk_nvram(struct wk_image *im) {
     free(nv);return rc;
 }
 
+/* Replace the body with: if (flags) *flags = 0; return 1; */
+static int wk_debugger(struct wk_image *im) {
+    static const unsigned char thumb[]={0x00,0x28,0x01,0xd0,0x00,0x23,0x03,0x60,0x01,0x20,0x70,0x47};
+    static const unsigned char arm[]={0x00,0x00,0x50,0xe3,0x00,0x30,0xa0,0x13,0x00,0x30,0x80,0x15,
+                                      0x01,0x00,0xa0,0xe3,0x1e,0xff,0x2f,0xe1};
+    size_t p=wk_symbol(im,"_PE_i_can_has_debugger");
+    if(p==SIZE_MAX) {
+        if(!memmem(im->b,im->len,"i_can_has_debugger",18)) {
+            kp_absent("This kernel has no PE_i_can_has_debugger gate");return 0;
+        }
+        return kp_unsupported("PE_i_can_has_debugger has no unique symbol; stripped fallback is unavailable");
+    }
+    int is_thumb=0;
+    size_t next=SIZE_MAX;
+    for(uint32_t j=0;j<im->nsyms;j++) {
+        const unsigned char *sym=im->b+im->symoff+(size_t)j*12;
+        if(sym[4]&0xe0) continue;
+        uint32_t value=read_le32(sym+8);
+        size_t at=wk_off(im,value&~1u);
+        if(at==p && ((value&1u) || (sym[6]&8u))) is_thumb=1;
+        if(at!=SIZE_MAX && at>p && at<next) next=at;
+    }
+    const unsigned char *body=is_thumb?thumb:arm;
+    size_t n=is_thumb?sizeof(thumb):sizeof(arm);
+    if(next==SIZE_MAX || next-p<n) return kp_unsupported("PE_i_can_has_debugger is too small for its replacement");
+    for(size_t i=0;i<n;i+=4)
+        if(wk_add(im,"PE_i_can_has_debugger",p+i,body+i,4)) return -1;
+    return 0;
+}
+/* AMFI start parses the boot-arg, then `beq` skips `movs rX,#1; str[b] rX,[flag]`. */
+static int wk_amfi_get_out_of_my_way(struct wk_image *im) {
+    const char *name="amfi_get_out_of_my_way";
+    size_t s=wk_string(im,name,0),ref;
+    if(s==SIZE_MAX) {
+        if(!memmem(im->b,im->len,name,strlen(name))) { kp_absent("This kernel has no amfi_get_out_of_my_way boot-arg");return 0; }
+        return kp_unsupported("amfi_get_out_of_my_way string is ambiguous");
+    }
+    if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) {
+        /* ARMv6 kernels build AMFI in ARM mode with literal-pool references. */
+        struct wk_refs arm={{0},0,0};
+        wk_arm_references(&arm,im,wk_va(im,s));
+        if(wk_unique(arm,&ref)) return kp_unsupported("No unique reference to amfi_get_out_of_my_way");
+        static const unsigned char arm_nop[4]={0x00,0x00,0xa0,0xe1};
+        size_t end=SIZE_MAX;
+        for(size_t x=ref+8;x<ref+0x60 && x+4<=im->len;x+=4)
+            if((read_le32(im->b+x-4)&UINT32_C(0x0c100000))==UINT32_C(0x04000000) &&
+               (read_le32(im->b+x-8)&UINT32_C(0x0fff0fff))==UINT32_C(0x03a00001)) { end=x;break; }
+        if(end==SIZE_MAX) return kp_unsupported("No ARM amfi_get_out_of_my_way flag store");
+        size_t hits=0,nops=0;
+        for(size_t q=ref+4;q+8<end;q+=4) {
+            size_t t;
+            if(wk_arm_beq(im,q,&t) || wk_arm_bne(im,q,&t)) {
+                if(t!=end) continue;
+                if(wk_add(im,"AMFI amfi_get_out_of_my_way",q,arm_nop,4)) return -1;
+                hits++;
+            } else if(wk_arm_nop(read_le32(im->b+q))) nops++;
+        }
+        if(!hits && nops) {
+            /* Already patched: report the NOPs as unchanged edits. */
+            for(size_t q=ref+4;q+8<end;q+=4)
+                if(wk_arm_nop(read_le32(im->b+q)) &&
+                   wk_add(im,"AMFI amfi_get_out_of_my_way",q,im->b+q,4)) return -1;
+            return 0;
+        }
+        if(!hits) return kp_unsupported("No ARM branch skips the amfi_get_out_of_my_way flag store");
+        return 0;
+    }
+    struct wk_range code=wk_code(im,ref);
+    const unsigned char nop[2]={0x00,0xbf};
+    size_t found=SIZE_MAX,found_end=SIZE_MAX;
+    for(size_t q=ref;q<ref+0x40 && q+4<=code.end;q+=wk_width(im,q)) {
+        /* Later boot-args follow the same pattern; the first flag store is ours. */
+        if(found_end!=SIZE_MAX && q>=found_end) break;
+        uint16_t h=wk_u16(im,q);
+        if((h&0xff00)!=0xd000 && h!=0xbf00) continue;
+        size_t t=SIZE_MAX;
+        if(h==0xbf00) {
+            /* Already patched: the NOP follows the debug-flag TST.W. */
+            if(q<ref+4 || (wk_u16(im,q-4)&0xfbf0)!=0xf010 || (wk_u16(im,q-2)&0x0f00)!=0x0f00) continue;
+            for(size_t x=q+2;x<q+0x30 && x+4<=code.end;x+=wk_width(im,x)) {
+                uint16_t v=wk_u16(im,x),w=wk_u16(im,x-4);
+                if(x>q+2 && ((wk_u16(im,x-2)&0xf000)==0x6000 || (wk_u16(im,x-2)&0xf800)==0x7000 ||
+                             (w&0xfff0)==0xf880 || (w&0xfff0)==0xf8c0)) { t=x;break; }
+                (void)v;
+            }
+        } else {
+            int kind; t=wk_branch(im,q,&kind);
+            if(kind!=1 || t==SIZE_MAX || t<=q || t-q>0x30) continue;
+        }
+        if(t==SIZE_MAX || t-q<6) continue;
+        size_t e=t;
+        /* XNU 1357 ends the store block with `b t` over a literal-pool halfword. */
+        for(size_t x=q+2;x+2<=t;x+=wk_width(im,x)) {
+            uint16_t v=wk_u16(im,x);
+            if((v&0xf800)!=0xe000) continue;
+            int32_t d=(int32_t)((v&0x7ff)<<21)>>20;
+            if((int64_t)x+4+d==(int64_t)t && t-x<=4) e=x;
+            break;
+        }
+        uint16_t s2=wk_u16(im,e-2),s4=wk_u16(im,e-4);
+        int store=(s2&0xf800)==0x6000 || (s2&0xf800)==0x7000 ||
+                  (s4&0xfff0)==0xf880 || (s4&0xfff0)==0xf8c0;
+        int one=0;
+        for(size_t x=q+2;x<t;x+=wk_width(im,x)) if((wk_u16(im,x)&0xf8ff)==0x2001) one=1;
+        if(!store || !one) continue;
+        if(found!=SIZE_MAX && found!=q) return kp_unsupported("amfi_get_out_of_my_way guard is ambiguous");
+        found=q;found_end=t;
+    }
+    if(found==SIZE_MAX) return kp_unsupported("No validated amfi_get_out_of_my_way guard after its boot-arg parse");
+    return wk_add(im,"AMFI amfi_get_out_of_my_way",found,nop,2);
+}
 static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) {
     struct wk_image im;
     if(wk_open(&im,buf,len)) { fprintf(stderr,"Invalid or unsupported ARM Mach-O kernel metadata.\n");return -1; }
@@ -796,6 +907,8 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
         case KP_NAND_PRESERVE:rc=wk_nand_preserve(&im);break;
         case KP_NOR_READ_BRIDGE:rc=wk_nor_read_bridge(&im);break;
         case KP_NVRAM_KERNEL_ONLY:rc=wk_nvram(&im);break;
+        case KP_DEBUGGER:rc=wk_debugger(&im);break;
+        case KP_AMFI_GET_OUT_OF_MY_WAY:rc=wk_amfi_get_out_of_my_way(&im);break;
         default:rc=-1;break;
         }
         if(kp_finish(rc)) failed=1;

@@ -295,6 +295,64 @@ static size_t ka_boolean_trust_query(const struct kd_ctx *ctx,
     return selected;
 }
 
+static int ka_one(uint32_t w) {
+    return (w&0xffffffe0)==0x52800020 || (w&0xffffffe0)==0x320003e0;
+}
+/* iOS 7-9: `bl static; tbnz w0,#0|cbnz w0,trusted; mov x0,xN; bl loaded`. */
+static size_t ka_loaded_trust_query(const struct kd_ctx *ctx,
+                                    const struct ka_scope *scope,int *already) {
+    size_t selected=KD_NONE;
+    for(size_t p=scope->code+4;p+36<=scope->code_end;p+=4) {
+        if(kd_word(ctx,p)!=0xd2800282 || (kd_word(ctx,p-4)&0xfffffc1f)!=0x91007001 ||
+           (kd_word(ctx,p+4)&0xffe0ffff)!=0xaa0003e0 ||
+           (kd_word(ctx,p+8)&0xfc000000)!=0x94000000) continue;
+        int one=0;size_t loop=KD_NONE;
+        uint32_t next=kd_word(ctx,p+12);
+        if((next&0xff00001f)==0x34000000) {
+            size_t found=kd_branch(ctx,p+12);
+            one=found>p && found-p<=0x40 && ka_one(kd_word(ctx,found));
+        }
+        for(size_t q=p+12;q<p+36;q+=4) {
+            uint32_t w=kd_word(ctx,q);
+            if(q<p+28 && ka_one(w)) one=1;
+            if((w&0x7f000000)==0x35000000 || (w&0xff000010)==0x54000000) {
+                size_t t=kd_branch(ctx,q);
+                if(t<p) { loop=t;break; }
+            }
+        }
+        if(!one || loop==KD_NONE || p-loop>0x40) continue;
+        size_t fn=KD_NONE;int patched=0;
+        for(size_t q=p-4;q+0x80>p && q>=scope->code;q-=4) {
+            uint32_t w=kd_word(ctx,q);
+            if(w==0xd65f03c0 && q>=scope->code+4 && kd_word(ctx,q-4)==0x52800020) {
+                fn=q-4;patched=1;break;
+            }
+            if(w==0xd65f03c0) break;
+            if((w&0xffc003e0)!=0xa98003e0) continue;
+            fn=q;
+            while(fn>=scope->code+4 && ((kd_word(ctx,fn-4)&0xffc003e0)==0xa98003e0 ||
+                                        kd_word(ctx,fn-4)==0x910003fd)) fn-=4;
+            if(fn>=scope->code+8 && kd_word(ctx,fn-4)==0xd65f03c0 &&
+               kd_word(ctx,fn-8)==0x52800020) { fn-=8;patched=1; }
+            break;
+        }
+        if(fn==KD_NONE) continue;
+        int calls=0;
+        for(size_t q=scope->code+20;q+4<=scope->code_end;q+=4) {
+            if((kd_word(ctx,q)&0xfc000000)!=0x94000000 || kd_branch(ctx,q)!=fn) continue;
+            for(size_t g=q-16;g<q;g+=4) {
+                uint32_t w=kd_word(ctx,g);
+                if(((w&0x7ff80000)==0x37000000 || (w&0xff00001f)==0x35000000) &&
+                   (kd_word(ctx,g-4)&0xfc000000)==0x94000000) { calls++;break; }
+            }
+        }
+        if(!calls) continue;
+        if(ka_unique(&selected,fn)) return KD_NONE;
+        *already=patched;
+    }
+    return selected;
+}
+
 /* Early iOS 16 calls a frameless PPL selector stub instead of a function
  * prologue. Tie that entry to the packed trust flags and failure diagnostic,
  * and require its neighboring selectors to share the same dispatcher. */
@@ -413,20 +471,28 @@ static int ka_trust(struct kd_ctx *ctx, const struct ka_scope *scope, int *moder
         *modern = 0;
         return emit?kd_add(ctx, old, patch, sizeof(patch), "AMFI legacy trust-query flags"):0;
     }
-    int boolean_already=0;
+    int boolean_already=0,loaded_already=0;
     size_t boolean=ka_boolean_trust_query(ctx,scope,&boolean_already);
-    if(boolean!=KD_NONE) {
-        if(boolean_already) {
+    size_t loaded=ka_loaded_trust_query(ctx,scope,&loaded_already);
+    if(boolean!=KD_NONE || (loaded!=KD_NONE && loaded_already)) {
+        if(boolean_already || boolean==KD_NONE) {
             *modern=0;
             if(emit) {
                 kp.results[kp.active].status=KP_ALREADY;
-                kp.results[kp.active].reason="Validated AMFI Boolean trust-cache query already patched";
+                kp.results[kp.active].reason=loaded!=KD_NONE && loaded_already ?
+                    "Validated AMFI loaded trust-cache query already patched" :
+                    "Validated AMFI Boolean trust-cache query already patched";
             }
             return 0;
         }
         const uint32_t patch[]={0x52800020,0xd65f03c0};
         *modern=0;
         return emit?kd_add(ctx,boolean,patch,sizeof(patch),"AMFI Boolean trust-cache query"):0;
+    }
+    if(loaded!=KD_NONE) {
+        const uint32_t patch[]={0x52800020,0xd65f03c0};
+        *modern=0;
+        return emit?kd_add(ctx,loaded,patch,sizeof(patch),"AMFI loaded trust-cache query"):0;
     }
     return ka_fail("unable to validate trust-cache query ABI");
 }

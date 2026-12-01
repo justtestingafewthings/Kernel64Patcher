@@ -133,3 +133,38 @@ static int dp_amfi_get_out_of_my_way(struct kd_ctx *c) {
     }
     return kp_unsupported("No validated amfi_get_out_of_my_way debug-flag guard");
 }
+
+/* Without sepOS, BICS mode 0 waits forever for AppleSEPHiloService and AppleCLCD never registers. */
+static int dp_iomfb_ap_bics(struct kd_ctx *c) {
+    if(!memmem(c->buf,c->len,"\0make_sep",sizeof("\0make_sep")) ||
+       !memmem(c->buf,c->len,"\0AppleSEPHiloService",sizeof("\0AppleSEPHiloService"))) {
+        kp_absent("IOMFB does not use SEP-backed BICS through AppleSEPHiloService");return 0;
+    }
+    /* Anchor on the leading NUL so "set_bics_mode" cannot match. */
+    const unsigned char *s=memmem(c->buf,c->len,"\0bics_mode",sizeof("\0bics_mode"));
+    if(!s) return da_fail("IOMFB bics_mode string");
+    size_t name=(size_t)(s-c->buf)+1;
+    size_t selected=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=r->off;p+8<=r->off+r->size;p+=4) {
+            unsigned reg;size_t target;
+            if(!kd_address(c,p,&reg,&target) || target!=name || reg!=0) continue;
+            size_t call=KD_NONE;
+            for(size_t q=p+8;q<p+32 && q+12<=r->off+r->size;q+=4)
+                if(da_bl(kd_word(c,q))) { call=q;break; }
+            if(call==KD_NONE) continue;
+            for(size_t q=call+4;q<call+16 && q+8<=r->off+r->size;q+=4) {
+                uint32_t w=kd_word(c,q),next=kd_word(c,q+4);
+                /* csel w2, wDefault, wParsed, eq ; cmp w2, #2 */
+                if(((w&0xffe0fc1f)!=0x1a800002 && w!=0x52800022) || (next&0xfffffc1f)!=0x7100081f ||
+                   ((next>>5)&31)!=2) continue;
+                if(selected!=KD_NONE && selected!=q) return da_fail("unique IOMFB bics_mode selection");
+                selected=q;
+            }
+        }
+    }
+    if(selected==KD_NONE) return da_fail("IOMFB bics_mode selection");
+    return kd_add_word(c,selected,0x52800022,"IOMFB AP BICS mode");
+}

@@ -304,6 +304,7 @@ static int patch_dynamic_kernel(unsigned char *buf,size_t len,uint64_t selection
         else if(id==KP_DEBUGGER) rc=dp_debugger(c);
         else if(id==KP_CS_ENFORCEMENT || id==KP_LIBRARY_VALIDATION) rc=dp_policy(c,(enum kp_id)id);
         else if(id==KP_AMFI_GET_OUT_OF_MY_WAY) rc=dp_amfi_get_out_of_my_way(c);
+        else if(id==KP_IOMFB_AP_BICS) rc=dp_iomfb_ap_bics(c);
         else rc=kp_unsupported("This policy finder currently supports ARM32 kernels only");
         if(kp_finish(rc)) result=-1;
     }

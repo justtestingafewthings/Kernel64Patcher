@@ -909,6 +909,7 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
         case KP_NVRAM_KERNEL_ONLY:rc=wk_nvram(&im);break;
         case KP_DEBUGGER:rc=wk_debugger(&im);break;
         case KP_AMFI_GET_OUT_OF_MY_WAY:rc=wk_amfi_get_out_of_my_way(&im);break;
+        case KP_IOMFB_AP_BICS:kp_absent("ARM32 IOMFB never selects SEP-backed BICS");rc=0;break;
         default:rc=-1;break;
         }
         if(kp_finish(rc)) failed=1;

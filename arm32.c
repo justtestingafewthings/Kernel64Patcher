@@ -386,6 +386,10 @@ static int wk_fairplay(struct wk_image *im) {
     const char anchor[]="fairplay returned 0x%08x\n";
     size_t text=wk_string(im,anchor,0);
     if(text==SIZE_MAX) {
+        /* From iOS 4 FairPlayIOKit only decrypts; AMFI owns executable validation. */
+        if(im->xnu>=1504) {
+            kp_absent("This kernel's FairPlay has no executable-validation rejection path");return 0;
+        }
         if(memmem(im->b,im->len,"FairPlayIOKit",13))
             return kp_unsupported("FairPlay is present but its validated rejection path was not found");
         kp_absent("This kernel has no FairPlay executable-validation component");return 0;
@@ -898,8 +902,11 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
             else rc=kp_unsupported("No validated ARM finder for this guard");
             break;
         case KP_APFS_MOUNT_AUTH:case KP_APFS_REMOUNT:
-            rc=kp_unsupported("No validated ARM APFS finder for this guard");
+            if(!memmem(im.b,im.len,"com.apple.filesystems.apfs",26))
+                kp_absent("This kernel has no APFS");
+            else rc=kp_unsupported("No validated ARM APFS finder for this guard");
             break;
+        case KP_STORAGE_KEYS:kp_absent("Legacy UID AES storage access targets ARM64 kernels");break;
         case KP_FAIRPLAY_VALIDATION:rc=wk_fairplay(&im);break;
         case KP_VM_MAP_PROTECTION:rc=wk_vm_map_protection(&im);break;
         case KP_AMFI_VNODE_VALIDATION:rc=wk_amfi_vnode_validation(&im);break;

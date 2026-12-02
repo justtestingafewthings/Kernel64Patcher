@@ -936,6 +936,42 @@ static int dj_dounmount_vnode_rele(struct kd_ctx *c) {
     return kd_add_word(c,site,0xd503201f,"dounmount covered-vnode vnode_rele");
 }
 
+/* mount_common, xnu-3789.50+: after `mov/movk wK,#0x?27004f6|8; and wT,wFlags,wK;
+ * orr wS,wA,wT` comes `orr wD,wS,#MNT_NOSUID` (patched to `mov wD,wS`). */
+static int dj_nosuid(struct kd_ctx *c) {
+    if(c->xnu<3789) { kp_absent("This kernel predates forced MNT_NOSUID mounts");return 0; }
+    size_t site=KD_NONE;int anchors=0;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+3)&~(size_t)3;p+0x30<=r->off+r->size;p+=4) {
+            uint32_t a=kd_word(c,p),b=kd_word(c,p+4);
+            if((a&0xff80001f)!=0x52800000+(a&31) || (b&0xff80001f)!=0x72800000+(a&31)) continue;
+            uint32_t k=0;
+            unsigned ha=(a>>21)&3,hb=(b>>21)&3;
+            if(ha>1 || hb>1 || ha==hb) continue;
+            k=(((a>>5)&0xffff)<<(16*ha))|(((b>>5)&0xffff)<<(16*hb));
+            if(((k|8)&0x7fffffff)!=0x127004fe) continue;
+            anchors++;
+            for(size_t q=p+8;q<p+0x28;q+=4) {
+                uint32_t w=kd_word(c,q);
+                if((w&0xffc00000)==0xb9000000 || (w&0x7ff80000)==0x36d00000) break;
+                if((w&0xfffffc00)==0x321d0000 || ((w&0xffe0ffe0)==0x2a0003e0 && (kd_word(c,q-4)&0xffe0fc00)==0x2a000000)) {
+                    if(site!=KD_NONE && site!=q) return kp_unsupported("Ambiguous forced MNT_NOSUID");
+                    site=q;break;
+                }
+            }
+        }
+    }
+    if(site==KD_NONE) {
+        if(anchors) { kp_absent("This kernel does not force MNT_NOSUID on mounts");return 0; }
+        return kp_unsupported("No validated mount_common mount-flag update");
+    }
+    uint32_t w=kd_word(c,site);
+    if((w&0xffe0ffe0)!=0x2a0003e0) w=0x2a0003e0|(((w>>5)&31)<<16)|(w&31);
+    return kd_add_word(c,site,w,"mount_common forced MNT_NOSUID");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -946,6 +982,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_VM_FAULT_CS:return dj_vm_fault_cs(c);
     case KP_LWVM_RW:return dj_lwvm_rw(c);
     case KP_DOUNMOUNT_VNODE_RELE:return dj_dounmount_vnode_rele(c);
+    case KP_NOSUID:return dj_nosuid(c);
     case KP_VM_MAP_ENTER: {
         /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
         int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");

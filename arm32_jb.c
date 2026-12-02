@@ -486,6 +486,47 @@ static int wj_rootfs_remount(struct wk_image *im) {
     return wk_width(im,rdonly)==2?wk_b(im,"__mac_mount read/write root rejection",rdonly,ok):wj_bw(im,"__mac_mount read/write root rejection",rdonly,ok);
 }
 
+/* Thumb MOVW/MOVT (top=1) immediate and destination; returns 0 if p is neither. */
+static int wj_movwt(const struct wk_image *im,size_t p,int top,unsigned *rd,uint32_t *imm) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    if((a&0xfbf0)!=(top?0xf2c0:0xf240) || (b&0x8000)) return 0;
+    *rd=(b>>8)&15;*imm=((a&15)<<12)|((a>>10)&1)<<11|((b>>12)&7)<<8|(b&0xff);
+    return 1;
+}
+/* mount_common, xnu-3789.50+: `mp->mnt_flag |= MNT_NOSUID` between the update-mask
+ * `&= ~MASK` and `|= flags & MASK`; MASK is 0x127004fe or 0x927004fe (NOSUID may
+ * be dropped from the keep mask). `orr.w|add.w rD,rS,#8` becomes `#0`. */
+static int wj_nosuid(struct wk_image *im) {
+    if(im->xnu<3789) { kp_absent("This kernel predates forced MNT_NOSUID mounts");return 0; }
+    size_t site=SIZE_MAX;int anchors=0;
+    for(size_t mi=0;mi<im->nmodules;mi++) {
+        struct wk_range code=im->modules[mi].text;
+        for(size_t p=code.start+0x10;p+0x40<=code.end;p+=2) {
+            unsigned rd,r2;uint32_t hi,lo;
+            if(!wj_movwt(im,p,1,&rd,&hi) || (hi&0x7fff)!=0x1270) continue;
+            int low=0;
+            for(size_t q=p-0x10;q<p;q+=2) if(wj_movwt(im,q,0,&r2,&lo) && r2==rd && (lo|8)==0x4fe) low=1;
+            if(!low) continue;
+            anchors++;
+            size_t q=p+4;
+            for(int n=0;n<12 && q+4<=code.end;n++,q+=wk_width(im,q)) {
+                uint16_t a=wk_u16(im,q),b=wk_u16(im,q+2);
+                if(((a&0xfff0)==0xf010 && b==0x6f80) || wj_lsls(im,q,26)!=16) break; /* MNT_MULTILABEL test */
+                if(((a&0xfbf0)==0xf040 || (a&0xfbf0)==0xf100) && !(a&0x0400) && (b&0x8000)==0 && ((b&0x70ff)==8 || (b&0x70ff)==0) && (b&0x0f00)!=0x0f00) {
+                    if(site!=SIZE_MAX && site!=q) return kp_unsupported("Ambiguous forced MNT_NOSUID");
+                    site=q;break;
+                }
+            }
+        }
+    }
+    if(site==SIZE_MAX) {
+        if(anchors) { kp_absent("This kernel does not force MNT_NOSUID on mounts");return 0; }
+        return kp_unsupported("No validated mount_common mount-flag update");
+    }
+    unsigned char b[4]={im->b[site],im->b[site+1],0x00,im->b[site+3]};
+    return wk_add(im,"mount_common forced MNT_NOSUID",site,b,4);
+}
+
 static int wj_in_text(const struct wk_image *im,size_t p,size_t n) {
     for(size_t i=0;i<im->nmodules;i++) if(wk_in(im->modules[i].text,p,n)) return 1;
     return 0;
@@ -700,6 +741,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_ROOTFS_REMOUNT:return wj_rootfs_remount(im);
     case KP_SANDBOX:return wj_sandbox(im);
     case KP_LWVM_RW:return wj_lwvm_rw(im);
+    case KP_NOSUID:return wj_nosuid(im);
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(im->b,im->len,im->xnu,wj_va64,im);
     case KP_TFP_ANYONE:return wj_policy_pair(im,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");
     case KP_GET_TASK_ALLOW:return wj_policy_pair(im,jb_debug_hooks,sizeof(jb_debug_hooks)/sizeof(*jb_debug_hooks),"MAC debug check hook");

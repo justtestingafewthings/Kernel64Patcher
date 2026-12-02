@@ -62,7 +62,8 @@ static struct {
     unsigned char *image;
     size_t length, image_offset;
     enum kp_id active;
-    uint64_t selection;
+    uint64_t selection, optional;
+    size_t active_first_edit;
     struct kp_result results[KP_COUNT];
     struct kp_edit edits[4096];
     size_t count;
@@ -72,8 +73,11 @@ static int kp_ignore_symbols;
 #define KP_BIT(id) (UINT64_C(1) << (id))
 #define KP_AMFI_BUNDLE (KP_BIT(KP_AMFI_TRUST) | KP_BIT(KP_AMFI_SHA1) | \
                         KP_BIT(KP_LAUNCH_CONSTRAINTS) | KP_BIT(KP_DEVELOPER_MODE))
+#define KP_JB_BUNDLE (KP_BIT(KP_TFP0) | KP_BIT(KP_TASK_CONVERSION) | KP_BIT(KP_CONVERT_PORT_TO_MAP) | \
+                      KP_BIT(KP_ROOTFS_REMOUNT) | KP_BIT(KP_APFS_REMOUNT) | KP_BIT(KP_APFS_MOUNT_AUTH) | \
+                      KP_BIT(KP_SANDBOX) | KP_BIT(KP_VM_MAP_PROTECTION) | KP_BIT(KP_VM_FAULT_CS))
 
-static void kp_begin(enum kp_id id) { kp.active=id; }
+static void kp_begin(enum kp_id id) { kp.active=id;kp.active_first_edit=kp.count; }
 static void kp_absent(const char *reason) {
     kp.results[kp.active].status=KP_ABSENT;
     kp.results[kp.active].reason=reason;
@@ -119,6 +123,11 @@ static int kp_finish(int result) {
     if(result) {
         if(r->status!=KP_UNSUPPORTED) r->status=KP_FAILED;
         if(!r->reason) r->reason="Patch discovery or validation failed";
+        /* Bundle members that are unsupported on this kernel are dropped, not fatal. */
+        if(r->status==KP_UNSUPPORTED && (kp.optional&KP_BIT(kp.active))) {
+            kp.count=kp.active_first_edit;r->matches=r->changes=0;
+            return 0;
+        }
         return -1;
     }
     if(r->matches) r->status=r->changes?KP_PLANNED:KP_ALREADY;

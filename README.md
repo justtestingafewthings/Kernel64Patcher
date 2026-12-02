@@ -20,6 +20,10 @@ Use `--list-patches` to list independent long options. On ARM64, `-a` selects AM
 Flags can be combined:
 
 - `-a`: Patch AMFI.
+- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`.
+  - A member that is unsupported on the kernel is reported and skipped; naming it explicitly makes it mandatory.
+  - Combine with `-a` for code signing.
+  - Static kernel patches only take effect on boot paths that skip KPP/KTRR enforcement, such as checkm8 or patched-iBoot boots.
 - `-f`: Bypass AppleFirmwareUpdate IMG4 signature validation.
 - `-s`: Bypass the SPU firmware-validation failure guard.
 - `-p`: Bypass the AMFI local-signing-key acquisition panic (iOS 15+).

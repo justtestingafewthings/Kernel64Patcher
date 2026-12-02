@@ -71,6 +71,7 @@ static void usage(const char *program) {
     fprintf(stderr, "\t-o\t\tPatch personalized root-hash authentication (iOS 15+)\n");
     fprintf(stderr, "\t-p\t\tPatch AMFI local-signing-key panic (iOS 15+)\n");
     fprintf(stderr, "\t-u\t\tPatch unencrypted data-volume panic guard\n");
+    fprintf(stderr, "\t-j\t\tApply every jailbreak patch validated for this kernel\n");
     fprintf(stderr, "  --dry-run  Validate and report without writing output\n");
     fprintf(stderr, "  --report <path>  Write a JSON patch report\n");
     fprintf(stderr, "  --no-symbols  Discover patches without symbol-table assistance\n");
@@ -83,7 +84,7 @@ int main(int argc, char **argv) {
     FILE *fp = NULL;
     size_t kernel_len;
     long length;
-    int dry_run = 0, result = 1, report_allowed = 0, legacy_amfi = 0;
+    int dry_run = 0, result = 1, report_allowed = 0, legacy_amfi = 0, jailbreak = 0;
     const char *report = NULL;
     uint64_t selection = 0, explicit_selection = 0;
     struct stat in_stat, out_stat;
@@ -104,6 +105,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-o")) selection |= KP_BIT(KP_ROOT_HASH);
         else if (!strcmp(argv[i], "-p")) selection |= KP_BIT(KP_LOCAL_SIGNING);
         else if (!strcmp(argv[i], "-u")) selection |= KP_BIT(KP_UNENCRYPTED);
+        else if (!strcmp(argv[i], "-j")) { selection |= KP_JB_BUNDLE;jailbreak=1; }
         else {
             unsigned id;
             for(id=0;id<KP_COUNT;id++)
@@ -115,6 +117,8 @@ int main(int argc, char **argv) {
     }
     if (!selection) { usage(argv[0]); return 1; }
     kp.selection=selection;kp.dry_run=dry_run;
+    /* -j applies every validated member; explicitly named members stay mandatory. */
+    if(jailbreak) kp.optional=KP_JB_BUNDLE&~explicit_selection;
     printf("%s: Starting...\n", __func__);
     fp = fopen(argv[1], "rb");
     if (!fp) { perror(argv[1]); return 1; }

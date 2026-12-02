@@ -382,6 +382,17 @@ static unsigned wj_tst(const struct wk_image *im,size_t p,uint32_t imm) {
     if(imm==0x4000 ? (a&0xfff0)==0xf410 && b==want : (a&0xfff0)==0xf010 && b==want) return a&15;
     return 16;
 }
+/* `lsls rD,rM,#(31-bit)` (16- or 32-bit) moving one flag bit into N; returns rM or 16. */
+static unsigned wj_lsls(const struct wk_image *im,size_t p,unsigned bit) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);unsigned sh=31-bit;
+    if((a&0xf800)==0 && ((a>>6)&31)==sh) return (a>>3)&7;
+    if(a==0xea5f && (b&0x8030)==0 && (((b>>12)&7)<<2|((b>>6)&3))==sh) return b&15;
+    return 16;
+}
+static unsigned wj_bit_test(const struct wk_image *im,size_t p,uint32_t imm,unsigned bit) {
+    unsigned r=wj_tst(im,p,imm);
+    return r!=16?r:wj_lsls(im,p,bit);
+}
 /* Conditional branch at p (16- or 32-bit) with condition `cond`, or NOP/B already written there. */
 static int wj_cond(const struct wk_image *im,size_t p,unsigned cond,size_t *to) {
     int kind;*to=wk_branch(im,p,&kind);
@@ -401,36 +412,77 @@ static int wj_rootfs_remount(struct wk_image *im) {
     for(size_t mi=0;mi<im->nmodules;mi++) {
         struct wk_range code=im->modules[mi].text;
         for(size_t p=code.start;p+12<=code.end;p+=wk_width(im,p)) {
-            unsigned f=wj_tst(im,p,1);size_t to,br=p+4,fall;
+            unsigned f=wj_bit_test(im,p,1,0);size_t to,br=p+wk_width(im,p),fall;
             if(f==16) continue;
             int kind;size_t target=wk_branch(im,br,&kind);
             uint16_t a=wk_u16(im,br);
-            if(!(wj_cond(im,br,1,&to) || (kind==2 && (a&0xf800)!=0xf000) || (kind==2 && wk_width(im,br)==4))) continue;
-            if(kind==2) to=target;
-            fall=br+wk_width(im,br);
-            if(!wj_movs1(im,fall)) continue;
+            /* iOS 7: `mov rE,#EPERM; ...; tst.w rF,#1; beq out`, patched to a NOP. */
+            int early=0;
+            for(size_t q=p>=code.start+12?p-12:code.start;q<p;q+=2) early|=wj_movs1(im,q);
+            int nopped=a==0xbf00 || (a==0xf3af && wk_u16(im,br+2)==0x8000);
+            if(early && ((wj_cond(im,br,0,&to) && to>br) || nopped)) {
+                fall=br;
+            } else {
+                early=0;
+                if(!(wj_cond(im,br,1,&to) || (kind==2 && (a&0xf800)!=0xf000) || (kind==2 && wk_width(im,br)==4))) continue;
+                if(kind==2) to=target;
+                fall=br+wk_width(im,br);
+                if(!wj_movs1(im,fall)) continue;
+            }
             /* The ROOTFS and VROOT tests precede within a few instructions. */
             size_t rootfs=SIZE_MAX,vroot=SIZE_MAX;
             for(size_t q=p>code.start+0x30?p-0x30:code.start;q<p;q+=2) {
-                if(wj_tst(im,q,0x40)!=16 || wj_tst(im,q,0x4000)!=16) rootfs=q;
-                if(rootfs==SIZE_MAX && wj_tst(im,q,1)!=16) vroot=q;
+                if(wj_bit_test(im,q,0x40,6)!=16 || wj_bit_test(im,q,0x4000,14)!=16) rootfs=q;
+                if(rootfs==SIZE_MAX && wj_bit_test(im,q,1,0)!=16) vroot=q;
+            }
+            if(rootfs==SIZE_MAX) {
+                /* watchOS 2.0: `tst #0x40; bne head`, the update/RDONLY block placed out of line. */
+                vroot=SIZE_MAX;
+                size_t lo=p>code.start+0x400?p-0x400:code.start,hi=p+0x400<code.end?p+0x400:code.end;
+                for(size_t q=lo;q+8<=hi && rootfs==SIZE_MAX;q+=2) {
+                    size_t t;
+                    if(wj_bit_test(im,q,0x40,6)==16 && wj_bit_test(im,q,0x4000,14)==16) continue;
+                    if(!wj_cond(im,q+wk_width(im,q),1,&t) || t>p || p-t>0x10) continue;
+                    for(size_t v=q>code.start+0x20?q-0x20:code.start;v<q;v+=2) if(wj_bit_test(im,v,1,0)!=16) vroot=v;
+                    if(vroot!=SIZE_MAX) rootfs=q;
+                }
             }
             if(rootfs==SIZE_MAX || vroot==SIZE_MAX) continue;
             if(rdonly!=SIZE_MAX) return kp_unsupported("Ambiguous __mac_mount root filesystem checks");
-            rdonly=br;ok=to;
+            rdonly=br;ok=early?SIZE_MAX:to;
             for(size_t q=vroot>code.start+0x40?vroot-0x40:code.start;q<vroot;q+=2)
-                if(wj_tst(im,q,0x20)==f) {
-                    size_t e,u=q+4;
-                    if((wj_cond(im,u,1,&e) && wj_movs1(im,e)) || wk_u16(im,u)==0xbf00 || (wk_u16(im,u)==0xf3af && wk_u16(im,u+2)==0x8000)) union_site=u;
+                if(wj_bit_test(im,q,0x20,5)==f) {
+                    size_t e,u=q+wk_width(im,q);
+                    /* `tst.w rF,#0x20; bne` or `lsls rT,rF,#26; bmi`. */
+                    unsigned cond=wj_tst(im,q,0x20)==f?1:4;
+                    if((wj_cond(im,u,cond,&e) && wj_movs1(im,e)) || wk_u16(im,u)==0xbf00 || (wk_u16(im,u)==0xf3af && wk_u16(im,u+2)==0x8000)) union_site=u;
                 }
         }
     }
     if(rdonly==SIZE_MAX) {
         /* xnu-2422 (iOS 7) introduced "Release kernels are not allowed to mount / as rw". */
         if(im->xnu<2422) { kp_absent("This kernel predates the read-only root mount restriction");return 0; }
+        /* watchOS 1-2: VROOT and MNT_ROOTFS tests lead straight to `orr rF,rF,#MNT_UPDATE`. */
+        for(size_t mi=0;mi<im->nmodules;mi++) {
+            struct wk_range code=im->modules[mi].text;
+            for(size_t p=code.start+0x10;p+0x20<=code.end;p+=2) {
+                if(wj_bit_test(im,p,0x40,6)==16 && wj_bit_test(im,p,0x4000,14)==16) continue;
+                int vroot=0;
+                for(size_t q=p-0x10;q<p;q+=2) vroot|=wj_bit_test(im,q,1,0)!=16;
+                if(!vroot) continue;
+                for(size_t q=p+4;q<p+0x20;q+=2) {
+                    if(wj_movs1(im,q)) break;
+                    uint16_t a=wk_u16(im,q),b=wk_u16(im,q+2);
+                    if((a&0xfff0)==0xf440 && (b&0x70ff)==0x3080 && (a&15)==((b>>8)&15)) {
+                        kp_absent("This kernel does not reject read/write root mounts");return 0;
+                    }
+                }
+            }
+        }
         return kp_unsupported("No validated __mac_mount root filesystem checks");
     }
     if(union_site!=SIZE_MAX && wk_add(im,"__mac_mount MNT_UNION rejection",union_site,wk_width(im,union_site)==2?nop:nopw,wk_width(im,union_site))) return -1;
+    if(ok==SIZE_MAX) return wk_add(im,"__mac_mount read/write root rejection",rdonly,wk_width(im,rdonly)==2?nop:nopw,wk_width(im,rdonly));
     return wk_width(im,rdonly)==2?wk_b(im,"__mac_mount read/write root rejection",rdonly,ok):wj_bw(im,"__mac_mount read/write root rejection",rdonly,ok);
 }
 

@@ -43,7 +43,7 @@ Flags can be combined:
 - `--tfp0`: Allow `task_for_pid(0)` to return the kernel task. The trap is located through `mach_trap_table`.
 - `--task-conversion-eval`: Let any caller convert the kernel task port. This patches every inlined `task_conversion_eval` (iOS 10.3+, watchOS 3.2+).
 - `--convert-port-to-map`: Stop the "userspace has control access to a kernel map" panic, so a kernel task port can resolve the kernel map (iOS 14+, watchOS 7+).
-- `--rootfs-remount`: Allow union mounts and a read/write mount of `/` in `__mac_mount`. Not needed before iOS 7. Not yet supported on watchOS 4+ or iOS/tvOS 26+.
+- `--rootfs-remount`: Allow union mounts and a read/write mount of `/` in `__mac_mount`. Not needed before iOS 7 or on watchOS 1.0, whose kernels do not reject it.
 - `--sandbox`: Make the Sandbox (Seatbelt) file, mount, process and IOKit check hooks return 0. Label and execve-transition hooks keep containers intact. Hook slots come from xnu's ABI-stable `mac_policy_ops`; chained and PAC pointer metadata is preserved.
 - `--apfs-root-snapshot`: Boot the APFS live filesystem instead of the `com.apple.os.update-` snapshot (iOS/tvOS 11-14, watchOS 4-7). Not applicable on sealed-system-volume kernels.
 - `--tfp-anyone`: Let any process get any task port: the AMFI and Sandbox `proc_check_get_task*` / `expose_task` hooks return 0. AMFI's hook functions are found from its `mac_policy_ops` initialisation code.

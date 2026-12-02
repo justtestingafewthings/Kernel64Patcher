@@ -370,7 +370,8 @@ static int dj_eperm(uint32_t w) { return (w&0xffffffe0)==0x52800020 || (w&0xffff
  *   ldrb/ldr; tbz wM,#6|#14,..    ; mnt_flag & MNT_ROOTFS
  *   tbnz wF,#0,ok; mov wE,#1      ; else "/" may not be mounted read/write */
 static int dj_rootfs_remount(struct kd_ctx *c) {
-    size_t union_site=KD_NONE,rdonly=KD_NONE;
+    /* [0]: ROOTFS test right before the check; [1]: out-of-line form, used only without [0]. */
+    size_t found[2]={KD_NONE,KD_NONE},unions[2]={KD_NONE,KD_NONE};int ambiguous[2]={0,0};
     for(size_t i=0;i<c->region_count;i++) {
         const struct kd_region *r=&c->regions[i];
         if(!r->executable) continue;
@@ -381,27 +382,42 @@ static int dj_rootfs_remount(struct kd_ctx *c) {
             /* `tbnz wF,#0,ok` (or its patched `b ok`) falls into EPERM; `tbz wF,#0`
              * (or its patched `tbnz wzr,#0`) branches to it. */
             if((dj_tb(w,0,1) && !zr) || da_b(w)) for(size_t q=p+4;q<p+16;q+=4) eperm|=dj_eperm(kd_word(c,q));
-            else if((dj_tb(w,0,0) || (dj_tb(w,0,1) && zr)) && kd_branch(c,p)>p) eperm=dj_eperm(kd_word(c,kd_branch(c,p)));
+            else if((dj_tb(w,0,0) || (dj_tb(w,0,1) && zr)) && kd_branch(c,p)>p)
+                /* iOS 7 sets the error first: `mov wE,#EPERM; tbz wF,#0,out`. */
+                eperm=dj_eperm(kd_word(c,kd_branch(c,p))) || dj_eperm(kd_word(c,p-4)) || dj_eperm(kd_word(c,p-8));
             if(!eperm) continue;
             size_t rootfs=KD_NONE,vroot=KD_NONE;
             for(size_t q=p-4;q>=p-0x30;q-=4) if(dj_tb(kd_word(c,q),6,0) || dj_tb(kd_word(c,q),14,0)) { rootfs=q;break; }
+            int far=0;
+            if(rootfs==KD_NONE) {
+                /* iOS 26+: `tbnz wM,#6,head` jumps to an out-of-line `orr #MNT_UPDATE; tbnz wF,#0`. */
+                size_t head=(kd_word(c,p-4)&0x7f800000)==0x32000000?p-4:p;
+                size_t lo=p>=r->off+0x800?p-0x800:r->off,hi=p+0x800<end?p+0x800:end;
+                for(size_t q=lo;q<hi;q+=4) {
+                    uint32_t u=kd_word(c,q);
+                    if((dj_tb(u,6,1) || dj_tb(u,14,1)) && kd_branch(c,q)==head) { rootfs=q;far=1;break; }
+                }
+            }
             /* A patched `b ok` directly follows the ROOTFS test, or the `orr #MNT_UPDATE`, and precedes EPERM. */
             if(rootfs==KD_NONE || (da_b(w) && (!dj_eperm(kd_word(c,p+4)) ||
-               !(p-rootfs==4 || (p-rootfs==8 && (kd_word(c,p-4)&0x7f800000)==0x32000000))))) continue;
+               !(far || p-rootfs==4 || (p-rootfs==8 && (kd_word(c,p-4)&0x7f800000)==0x32000000))))) continue;
             /* PAC authentication of vp->v_mount can separate the two tests. */
             for(size_t q=rootfs-4;q>=rootfs-0x48;q-=4) if(dj_tb(kd_word(c,q),0,0)) { vroot=q;break; }
             if(vroot==KD_NONE) continue;
             if(da_b(w) && kd_branch(c,p)<=p) continue;
-            if(rdonly!=KD_NONE) return kp_unsupported("Ambiguous __mac_mount root filesystem checks");
-            rdonly=p;
+            if(found[far]!=KD_NONE) ambiguous[far]=1;
+            found[far]=p;
             unsigned flags=da_b(w)?32:w&31;
             for(size_t q=vroot-4;q>=vroot-0x40;q-=4) {
                 uint32_t u=kd_word(c,q);
                 size_t t=kd_branch(c,q);
-                if(dj_tb(u,5,1) && ((u&31)==flags || (u&31)==31 || flags==32) && t!=KD_NONE && dj_eperm(kd_word(c,t))) { union_site=q;break; }
+                if(dj_tb(u,5,1) && ((u&31)==flags || (u&31)==31 || flags==32) && t!=KD_NONE && dj_eperm(kd_word(c,t))) { unions[far]=q;break; }
             }
         }
     }
+    int pick=found[0]!=KD_NONE?0:1;
+    if(ambiguous[pick]) return kp_unsupported("Ambiguous __mac_mount root filesystem checks");
+    size_t rdonly=found[pick],union_site=unions[pick];
     if(rdonly==KD_NONE) return kp_unsupported("No validated __mac_mount root filesystem checks");
     uint32_t ro=kd_word(c,rdonly);
     if(union_site!=KD_NONE && kd_add_word(c,union_site,(kd_word(c,union_site)&0xffffffe0)|31,"__mac_mount MNT_UNION rejection")) return -1;

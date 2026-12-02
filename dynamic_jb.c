@@ -702,6 +702,48 @@ static int dj_vm_fault_cs(struct kd_ctx *c) {
     return kd_add_word(c,site,dj_never_taken(w)?w:dj_never(w),"vm_fault_enter cs_bypass guard");
 }
 
+/* LwVM's import of PE_i_can_has_kernel_configuration (iOS 9.3.2-10) is pointed
+ * at a return-all-ones gadget so the system partition stays writable. */
+static int dj_lwvm_rw(struct kd_ctx *c) {
+    if(!memmem(c->buf,c->len,"com.apple.driver.LightweightVolumeManager",41)) { kp_absent("This kernel has no LightweightVolumeManager");return 0; }
+    size_t fn=dp_symbol(c,"_PE_i_can_has_kernel_configuration"),s=kd_string(c,"LwVM::%s - config information invalid");
+    if(fn==KD_NONE) {
+        if(!memmem(c->buf,c->len,"PE_i_can_has_kernel_configuration",33)) { kp_absent("LwVM predates the kernel-configuration write check");return 0; }
+        return kp_unsupported("PE_i_can_has_kernel_configuration has no unique symbol");
+    }
+    /* The embedded LwVM Mach-O precedes its cstrings inside __PRELINK_TEXT. */
+    size_t h=KD_NONE;
+    for(size_t p=s&~(size_t)3;s!=KD_NONE && p>=4 && s-p<0x800000;p-=4)
+        if(kd_word(c,p)==0xfeedfacf && kd_word(c,p+12)==11) { h=p;break; }
+    if(h==KD_NONE) return kp_unsupported("No LightweightVolumeManager Mach-O header");
+    /* Imports live in __DATA or a __DATA_CONST GOT. */
+    uint64_t lo[4],hi[4];unsigned segs=0;size_t p=h+32;
+    for(uint32_t i=0;i<kd_word(c,h+16) && p+72<=c->len && segs<4;i++) {
+        if(kd_word(c,p)==0x19 && !memcmp(c->buf+p+8,"__DATA",6)) { lo[segs]=kd_u64(c->buf+p+24);hi[segs]=lo[segs]+kd_u64(c->buf+p+32);segs++; }
+        if(kd_word(c,p+4)<8) break;
+        p+=kd_word(c,p+4);
+    }
+    if(!segs) return kp_unsupported("No LightweightVolumeManager data segment");
+    size_t gadget=KD_NONE;
+    for(size_t i=0;i<c->region_count && gadget==KD_NONE;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t q=(r->off+3)&~(size_t)3;q+8<=r->off+r->size;q+=4)
+            if((kd_word(c,q)==0x92800000 || kd_word(c,q)==0x12800000) && kd_word(c,q+4)==0xd65f03c0) { gadget=q;break; }
+    }
+    if(gadget==KD_NONE) return kp_unsupported("No return-all-ones gadget in kernel text");
+    unsigned slots=0;
+    for(unsigned g=0;g<segs;g++) for(uint64_t va=lo[g];va+8<=hi[g];va+=8) {
+        size_t q=kd_offset(c,va),t=q==KD_NONE?KD_NONE:dj_slot(c,q);
+        if(t!=fn && t!=gadget) continue;
+        if(dj_retarget(c,q,gadget,"LwVM PE_i_can_has_kernel_configuration import")) return -1;
+        slots++;
+    }
+    /* The import is the check. */
+    if(!slots) kp_absent("LwVM does not gate system-partition writes on this kernel");
+    return 0;
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -710,6 +752,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_ROOTFS_REMOUNT:return dj_rootfs_remount(c);
     case KP_SANDBOX:return dj_sandbox(c);
     case KP_VM_FAULT_CS:return dj_vm_fault_cs(c);
+    case KP_LWVM_RW:return dj_lwvm_rw(c);
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(c->buf,c->len,c->xnu,dj_va64,c);
     case KP_TFP_ANYONE:return dj_policy_pair(c,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");
     case KP_GET_TASK_ALLOW:return dj_policy_pair(c,jb_debug_hooks,sizeof(jb_debug_hooks)/sizeof(*jb_debug_hooks),"MAC debug check hook");

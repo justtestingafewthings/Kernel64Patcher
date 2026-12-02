@@ -589,6 +589,57 @@ static int wj_policy_pair(struct wk_image *im,const struct jb_hook *hooks,size_t
     return 0;
 }
 
+/* Data range of the kext whose cstrings contain `needle`, from its own Mach-O header. */
+static int wj_kext_data(const struct wk_image *im,const char *needle,uint32_t *lo,uint32_t *hi) {
+    size_t s=wk_string(im,needle,1);
+    if(s==SIZE_MAX) return 0;
+    for(size_t m=0;m<im->nmodules;m++) {
+        if(!wk_in(im->modules[m].strings,s,1)) continue;
+        size_t h=im->modules[m].header,p=h+28;
+        uint32_t n=read_le32(im->b+h+16);
+        for(uint32_t i=0;i<n && p+56<=im->len;i++) {
+            uint32_t cmd=read_le32(im->b+p),size=read_le32(im->b+p+4);
+            if(cmd==1 && !memcmp(im->b+p+8,"__DATA",6)) { *lo=read_le32(im->b+p+24);*hi=*lo+read_le32(im->b+p+28);return 1; }
+            if(size<8) return 0;
+            p+=size;
+        }
+    }
+    return 0;
+}
+/* LwVM write-protects the system partition (iOS 9.3.2-10) unless
+ * PE_i_can_has_kernel_configuration() allows it; LwVM's import of it is
+ * pointed at a return-all-ones gadget. */
+static int wj_lwvm_rw(struct wk_image *im) {
+    if(!memmem(im->b,im->len,"com.apple.driver.LightweightVolumeManager",41)) { kp_absent("This kernel has no LightweightVolumeManager");return 0; }
+    size_t fn=wk_symbol(im,"_PE_i_can_has_kernel_configuration");
+    uint32_t lo,hi;
+    if(fn==SIZE_MAX) {
+        if(!memmem(im->b,im->len,"PE_i_can_has_kernel_configuration",33)) { kp_absent("LwVM predates the kernel-configuration write check");return 0; }
+        return kp_unsupported("PE_i_can_has_kernel_configuration has no unique symbol");
+    }
+    if(!wj_kext_data(im,"LwVM::%s - config information invalid",&lo,&hi)) return kp_unsupported("No LightweightVolumeManager data segment");
+    int thumb=wj_thumb_symbol(im,fn);
+    uint32_t target=wk_va(im,fn)|(uint32_t)thumb,gadget=0;
+    for(size_t mi=0;mi<im->nmodules && !gadget;mi++) {
+        struct wk_range t=im->modules[mi].text;
+        for(size_t p=(t.start+1)&~(size_t)1;p+8<=t.end;p+=2)
+            if(wk_u16(im,p)==0xf04f && wk_u16(im,p+2)==0x30ff && wk_u16(im,p+4)==0x4770) { gadget=wk_va(im,p)|1;break; }
+    }
+    if(!gadget) return kp_unsupported("No return-all-ones gadget in kernel text");
+    unsigned slots=0;
+    for(uint32_t va=lo;va+4<=hi;va+=4) {
+        size_t p=wk_off(im,va);
+        if(p==SIZE_MAX) continue;
+        uint32_t v=read_le32(im->b+p);
+        if(v!=target && v!=gadget) continue;
+        if(wj_data_word(im,"LwVM PE_i_can_has_kernel_configuration import",p,gadget)) return -1;
+        slots++;
+    }
+    /* The import is the check: LwVM before iOS 9.3.2 / watchOS 2.2 has neither. */
+    if(!slots) kp_absent("LwVM does not gate system-partition writes on this kernel");
+    return 0;
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
@@ -596,6 +647,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_CONVERT_PORT_TO_MAP:return wj_convert_port_to_map(im);
     case KP_ROOTFS_REMOUNT:return wj_rootfs_remount(im);
     case KP_SANDBOX:return wj_sandbox(im);
+    case KP_LWVM_RW:return wj_lwvm_rw(im);
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(im->b,im->len,im->xnu,wj_va64,im);
     case KP_TFP_ANYONE:return wj_policy_pair(im,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");
     case KP_GET_TASK_ALLOW:return wj_policy_pair(im,jb_debug_hooks,sizeof(jb_debug_hooks)/sizeof(*jb_debug_hooks),"MAC debug check hook");

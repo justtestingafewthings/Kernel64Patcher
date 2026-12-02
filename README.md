@@ -20,7 +20,7 @@ Use `--list-patches` to list independent long options. On ARM64, `-a` selects AM
 Flags can be combined:
 
 - `-a`: Patch AMFI.
-- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`, `--apfs-root-snapshot`, `--get-task-allow`.
+- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`, `--apfs-root-snapshot`, `--get-task-allow`, `--lwvm-rw`.
   - A member that is unsupported on the kernel is reported and skipped; naming it explicitly makes it mandatory.
   - Combine with `-a` for code signing.
   - Static kernel patches only take effect on boot paths that skip KPP/KTRR enforcement, such as checkm8 or patched-iBoot boots.
@@ -47,6 +47,7 @@ Flags can be combined:
 - `--apfs-root-snapshot`: Boot the APFS live filesystem instead of the `com.apple.os.update-` snapshot (iOS/tvOS 11-14, watchOS 4-7). Not applicable on sealed-system-volume kernels.
 - `--tfp-anyone`: Let any process get any task port: the AMFI and Sandbox `proc_check_get_task*` / `expose_task` hooks return 0. AMFI's hook functions are found from its `mac_policy_ops` initialisation code.
 - `--get-task-allow`: Let any process debug any process: the AMFI and Sandbox `proc_check_debug` hooks return 0.
+- `--lwvm-rw`: Point LightweightVolumeManager's `PE_i_can_has_kernel_configuration` import at a return-all-ones gadget, so the system partition stays writable (iOS 9.3.2+, watchOS 2.2+). Needs the kernel symbol.
 - `--nand-preserve`: Reject automatic NAND epoch/signature migration and formatting when booting SSH ramdisks. On A5/A6 PPN NAND, the kernel ignores the `nand-enable-reformat` boot-arg.
 - `--dry-run`: Report changes without writing a kernel.
 - `--report <path>`: Write a JSON report with patch status, file offsets, virtual addresses and original/replacement bytes.

@@ -152,7 +152,9 @@ static int wj_tfp0(struct wk_image *im) {
  * xnu release whose slot holds that hook (earlier, some slots were label hooks
  * or reserved). Derived from security/mac_policy.h, xnu-1228 to xnu-12377.
  * Label, execve-transition and policy-lifecycle hooks are left alone. */
-static const struct { unsigned short index, xnu; } jb_sandbox_hooks[]={
+struct jb_hook { unsigned short index, xnu, until; };
+static int jb_hook_applies(const struct jb_hook *h,unsigned xnu) { return xnu>=h->xnu && (!h->until || xnu<h->until); }
+static const struct jb_hook jb_sandbox_hooks[]={
     {36,1228},  /* file_check_mmap */
     {82,8019},  /* vnode_check_copyfile */
     {87,1228},{88,1228},{90,1228},{91,1228}, /* mount_check_mount, _remount, _stat, _umount */
@@ -172,6 +174,17 @@ static const struct { unsigned short index, xnu; } jb_sandbox_hooks[]={
     {323,4570}, /* vnode_check_lookup_preflight */
     {334,2782}  /* iokit_check_get_property */
 };
+/* Task-port checks (task_for_pid-allow / get-task-allow) and the ptrace check.
+ * Removed hooks become reserved slots; slot 125 becomes
+ * vnode_check_lookup_postflight in xnu-12377, so ranges are bounded. */
+static const struct jb_hook jb_task_hooks[]={
+    {160,1228,8792},{159,1228,8792}, /* proc_check_get_task, _get_task_name */
+    {125,3247,8792},                 /* proc_check_expose_task */
+    {97,7195,0},{98,7195,0},{99,7195,0}, /* _expose_task_with_flavor, _get_task_with_flavor, _task_id_token_get_task */
+    {74,8019,0}                      /* proc_check_get_task_special_port */
+};
+static const struct jb_hook jb_debug_hooks[]={{157,1228,0}}; /* proc_check_debug */
+/* Sandbox hook slots exist from the given xnu onward; no upper bound. */
 #define JB_MPO_CRED_LABEL_UPDATE_EXECVE 18
 #define JB_MPO_COUNT_LEGACY 314
 #define JB_MPO_COUNT 335
@@ -440,47 +453,139 @@ static uint32_t wj_ret0(const struct wk_image *im,int thumb) {
     }
     return 0;
 }
-/* Sandbox's mac_policy_conf {name, fullname, labelnames, count, ops, ...};
- * iPhone OS 2-3 call it "Seatbelt Policy" with mpc_name "mb". */
-static int wj_sandbox(struct wk_image *im) {
-    int legacy=!memmem(im->b,im->len,"Seatbelt sandbox policy",23);
-    const char *full=legacy?"Seatbelt Policy":"Seatbelt sandbox policy",*shortname=legacy?"":"Sandbox";
+/* mac_policy_conf {name, fullname, labelnames, count, ops, ...} by its full
+ * name; an empty short name skips the mpc_name check. */
+static size_t wj_policy_ops(const struct wk_image *im,const char *full,const char *shortname,int *ambiguous) {
     size_t fs=wk_string(im,full,0),ops=SIZE_MAX,shortlen=strlen(shortname)+1;
-    if(fs==SIZE_MAX) {
-        if(!memmem(im->b,im->len,full,strlen(full))) { kp_absent("This kernel has no Sandbox policy");return 0; }
-        return kp_unsupported("Ambiguous Sandbox policy name");
-    }
+    *ambiguous=0;
+    if(fs==SIZE_MAX) return SIZE_MAX;
     uint32_t fva=wk_va(im,fs);
     for(size_t m=0;m<im->nmaps;m++) {
         size_t start=im->maps[m].off,end=start+im->maps[m].size;
         for(size_t p=(start+7)&~(size_t)3;p+20<=end;p+=4) {
             if(read_le32(im->b+p)!=fva || wj_in_text(im,p,4)) continue;
-            uint32_t name=read_le32(im->b+p-4);
-            size_t n=wk_off(im,name);
+            size_t n=wk_off(im,read_le32(im->b+p-4));
             uint32_t labels=read_le32(im->b+p+8);
-            if(n==SIZE_MAX || !labels || labels>8 || (!legacy && (im->len-n<shortlen || memcmp(im->b+n,shortname,shortlen)))) continue;
+            if(n==SIZE_MAX || labels>8 || (*shortname && (im->len-n<shortlen || memcmp(im->b+n,shortname,shortlen)))) continue;
             size_t o=wk_off(im,read_le32(im->b+p+12));
             if(o==SIZE_MAX || im->len-o<JB_MPO_COUNT_LEGACY*4) continue;
-            if(ops!=SIZE_MAX && ops!=o) return kp_unsupported("Ambiguous Sandbox mac_policy_conf");
+            if(ops!=SIZE_MAX && ops!=o) { *ambiguous=1;return SIZE_MAX; }
             ops=o;
         }
     }
+    return ops;
+}
+/* Point the policy's applicable hooks at a return-zero gadget of the hooks'
+ * instruction set; returns how many. */
+static int wj_retarget_hooks(struct wk_image *im,size_t ops,const struct jb_hook *hooks,size_t n,const char *name) {
+    int hooked=0;uint32_t gadget=0;
+    for(size_t i=0;i<n;i++) {
+        if(!jb_hook_applies(&hooks[i],im->xnu)) continue;
+        size_t slot=ops+(size_t)hooks[i].index*4;
+        uint32_t v=read_le32(im->b+slot);
+        if(!v || v==gadget) { if(v) hooked+=!wj_data_word(im,name,slot,gadget);continue; }
+        if(!wj_code(im,wk_off(im,v&~1u))) return kp_unsupported("mac_policy_ops hook slot is not a code pointer");
+        if(!gadget && !(gadget=wj_ret0(im,v&1))) return kp_unsupported("No return-zero gadget in kernel text");
+        if(wj_data_word(im,name,slot,gadget)) return -1;
+        hooked++;
+    }
+    return hooked;
+}
+/* iPhone OS 2-3 call the sandbox "Seatbelt Policy" with mpc_name "mb". */
+static size_t wj_sandbox_ops(const struct wk_image *im,int *present) {
+    int legacy=!memmem(im->b,im->len,"Seatbelt sandbox policy",23),ambiguous;
+    const char *full=legacy?"Seatbelt Policy":"Seatbelt sandbox policy";
+    *present=memmem(im->b,im->len,full,strlen(full))!=NULL;
+    return wj_policy_ops(im,full,legacy?"":"Sandbox",&ambiguous);
+}
+static int wj_sandbox(struct wk_image *im) {
+    int present;size_t ops=wj_sandbox_ops(im,&present);
+    if(!present) { kp_absent("This kernel has no Sandbox policy");return 0; }
     if(ops==SIZE_MAX) return kp_unsupported("No unique Sandbox mac_policy_ops table");
     uint32_t execve=read_le32(im->b+ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*4);
     if(!wj_code(im,wk_off(im,execve&~1u))) return kp_unsupported("Sandbox mac_policy_ops layout is not the validated one");
-    uint32_t gadget=wj_ret0(im,execve&1);
-    if(!gadget) return kp_unsupported("No return-zero gadget in kernel text");
-    unsigned hooked=0;
-    for(size_t i=0;i<sizeof(jb_sandbox_hooks)/sizeof(*jb_sandbox_hooks);i++) {
-        if(im->xnu<jb_sandbox_hooks[i].xnu) continue;
-        size_t slot=ops+(size_t)jb_sandbox_hooks[i].index*4;
-        uint32_t v=read_le32(im->b+slot);
-        if(!v) continue;
-        if(!wj_code(im,wk_off(im,v&~1u))) return kp_unsupported("Sandbox hook slot is not a code pointer");
-        if(wj_data_word(im,"Sandbox mac_policy_ops check hook",slot,gadget)) return -1;
+    int hooked=wj_retarget_hooks(im,ops,jb_sandbox_hooks,sizeof(jb_sandbox_hooks)/sizeof(*jb_sandbox_hooks),"Sandbox mac_policy_ops check hook");
+    if(hooked<0) return -1;
+    return hooked>=8?0:kp_unsupported("Too few Sandbox check hooks in mac_policy_ops");
+}
+/* AMFI fills its mac_policy_ops at start: `str rHook,[rOps,#index*4]` with
+ * rHook from MOVW/MOVT (+ADD pc) or a literal load. Returns the hook for
+ * `index` (Thumb bit kept) or 0; the ops base is the register with the most
+ * code-pointer stores. */
+static uint32_t wj_amfi_hook(const struct wk_image *im,struct wk_range code,unsigned index) {
+    unsigned counts[16]={0};uint32_t found=0;
+    for(int pass=0;pass<2;pass++) {
+        unsigned base=0;
+        if(pass) {
+            for(unsigned r=1;r<16;r++) if(r!=13 && counts[r]>counts[base]) base=r;
+            if(base==13 || counts[base]<8) return 0;
+        }
+        uint32_t value[16]={0};unsigned valid=0;
+        for(size_t p=code.start;p+4<=code.end;p+=wk_width(im,p)) {
+            uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);unsigned rd,rt=16,rn=16,off=0;uint32_t v;int high,kind;
+            if((a&0xff00)==0xb500) valid=0;
+            if(wk_mov(a,b,&rd,&v,&high)) { value[rd]=high?((valid>>rd&1)?(value[rd]&0xffff):0)|(v<<16):v;valid|=1u<<rd;continue; }
+            if((a&0xff78)==0x4478) { rd=(a&7)|((a>>4)&8);if(valid>>rd&1) value[rd]+=wk_va(im,p)+4;continue; }
+            if((a&0xf800)==0x4800) {
+                rd=(a>>8)&7;size_t q=wk_off(im,((wk_va(im,p)+4)&~3u)+(a&255)*4);
+                if(q!=SIZE_MAX && im->len-q>=4) { value[rd]=read_le32(im->b+q);valid|=1u<<rd; } else valid&=~(1u<<rd);
+                continue;
+            }
+            if((a&0xf800)==0x6000) { rt=a&7;rn=(a>>3)&7;off=((a>>6)&31)*4; }
+            else if((a&0xfff0)==0xf8c0) { rt=b>>12;rn=a&15;off=b&0xfff; }
+            if(rt<16 && (valid>>rt&1) && wj_code(im,wk_off(im,value[rt]&~1u)) && off/4<JB_MPO_COUNT && !(off&3)) {
+                if(!pass) counts[rn]++;
+                else if(rn==base && off==index*4) {
+                    if(found && found!=value[rt]) return 0;
+                    found=value[rt];
+                }
+            }
+            (void)wk_branch(im,p,&kind);
+            if(kind==3) valid&=~0x100fu;
+        }
+    }
+    return found;
+}
+static int wj_amfi_hooks(struct wk_image *im,const struct jb_hook *hooks,size_t n,const char *name) {
+    size_t s=wk_string(im,"Apple Mobile File Integrity",0);
+    struct wk_range code={0,0};
+    if(s==SIZE_MAX) return 0;
+    for(size_t m=0;m<im->nmodules;m++) if(wk_in(im->modules[m].strings,s,1)) code=im->modules[m].text;
+    if(!code.end) {
+        /* Flattened kernels: the code that references the name. */
+        size_t ref;
+        if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) return 0;
+        code=wk_code(im,ref);
+    }
+    int hooked=0;
+    for(size_t i=0;i<n;i++) {
+        if(!jb_hook_applies(&hooks[i],im->xnu)) continue;
+        uint32_t fn=wj_amfi_hook(im,code,hooks[i].index);
+        size_t p=fn?wk_off(im,fn&~1u):SIZE_MAX;
+        if(p==SIZE_MAX) continue;
+        static const unsigned char thumb[4]={0x00,0x20,0x70,0x47},arm[8]={0x00,0x00,0xa0,0xe3,0x1e,0xff,0x2f,0xe1};
+        if(fn&1) { if(wk_add(im,name,p,thumb,4)) return -1; }
+        else if(wk_add(im,name,p,arm,4) || wk_add(im,name,p+4,arm+4,4)) return -1;
         hooked++;
     }
-    return hooked>=8?0:kp_unsupported("Too few Sandbox check hooks in mac_policy_ops");
+    return hooked;
+}
+/* The same MAC hooks in AMFI and Sandbox decide task-port and debugger access. */
+static int wj_policy_pair(struct wk_image *im,const struct jb_hook *hooks,size_t n,const char *name) {
+    int ambiguous,present;
+    size_t sandbox=wj_sandbox_ops(im,&present);
+    int a=wj_amfi_hooks(im,hooks,n,name),s=0;
+    if(a<0) return -1;
+    if(!a) {
+        size_t amfi=wj_policy_ops(im,"Apple Mobile File Integrity","AMFI",&ambiguous);
+        if(amfi!=SIZE_MAX && (a=wj_retarget_hooks(im,amfi,hooks,n,name))<0) return -1;
+    }
+    if(sandbox!=SIZE_MAX && (s=wj_retarget_hooks(im,sandbox,hooks,n,name))<0) return -1;
+    if(!a && !s) {
+        if(!memmem(im->b,im->len,"Apple Mobile File Integrity",27) && !present) { kp_absent("This kernel has no AMFI or Sandbox policy");return 0; }
+        return kp_unsupported("No AMFI or Sandbox implementation of these checks was found");
+    }
+    return 0;
 }
 
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
@@ -491,6 +596,8 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_ROOTFS_REMOUNT:return wj_rootfs_remount(im);
     case KP_SANDBOX:return wj_sandbox(im);
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(im->b,im->len,im->xnu,wj_va64,im);
+    case KP_TFP_ANYONE:return wj_policy_pair(im,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");
+    case KP_GET_TASK_ALLOW:return wj_policy_pair(im,jb_debug_hooks,sizeof(jb_debug_hooks)/sizeof(*jb_debug_hooks),"MAC debug check hook");
     default:return kp_unsupported("This jailbreak patch has no ARM32 finder");
     }
 }

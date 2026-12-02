@@ -418,17 +418,16 @@ static int dj_rootfs_remount(struct kd_ctx *c) {
 
 /* Sandbox's mac_policy_conf {name, fullname, labelnames, labelname_count, ops, ...}
  * is the data slot pair pointing at "Sandbox" and "Seatbelt sandbox policy". */
-static size_t dj_sandbox_ops(const struct kd_ctx *c) {
-    const char full[]="Seatbelt sandbox policy",shortname[]="Sandbox";
-    size_t found=KD_NONE;
+static size_t dj_policy_ops(const struct kd_ctx *c,const char *full,const char *shortname) {
+    size_t found=KD_NONE,fl=strlen(full)+1,sl=strlen(shortname)+1;
     for(size_t i=0;i<c->region_count;i++) {
         const struct kd_region *r=&c->regions[i];
         if(!dj_data_region(r)) continue;
         for(size_t p=(r->off+15)&~(size_t)7;p+40<=r->off+r->size;p+=8) {
             size_t s=dj_slot(c,p);
-            if(s==KD_NONE || c->len-s<sizeof(full) || memcmp(c->buf+s,full,sizeof(full))) continue;
+            if(s==KD_NONE || c->len-s<fl || memcmp(c->buf+s,full,fl)) continue;
             size_t n=dj_slot(c,p-8);
-            if(n==KD_NONE || c->len-n<sizeof(shortname) || memcmp(c->buf+n,shortname,sizeof(shortname))) continue;
+            if(n==KD_NONE || c->len-n<sl || memcmp(c->buf+n,shortname,sl)) continue;
             size_t ops=dj_slot(c,p+24);
             if(ops==KD_NONE || !dj_in_data(c,ops,JB_MPO_COUNT*8)) continue;
             if(found!=KD_NONE && found!=ops) return KD_NONE;
@@ -437,24 +436,120 @@ static size_t dj_sandbox_ops(const struct kd_ctx *c) {
     }
     return found;
 }
-static int dj_sandbox(struct kd_ctx *c) {
-    if(!memmem(c->buf,c->len,"Seatbelt sandbox policy",23)) { kp_absent("This kernel has no Sandbox policy");return 0; }
-    size_t ops=dj_sandbox_ops(c),gadget=dj_ret0(c);
-    if(ops==KD_NONE) return kp_unsupported("No unique Sandbox mac_policy_ops table");
+/* Point the policy's applicable hooks at a return-zero gadget; returns how many. */
+static int dj_retarget_hooks(struct kd_ctx *c,size_t ops,const struct jb_hook *hooks,size_t n,const char *name) {
+    size_t gadget=dj_ret0(c);
     if(gadget==KD_NONE) return kp_unsupported("No return-zero gadget in kernel text");
-    if(dj_code_slot(c,ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*8)==KD_NONE)
-        return kp_unsupported("Sandbox mac_policy_ops layout is not the validated one");
-    unsigned hooked=0;
-    for(size_t i=0;i<sizeof(jb_sandbox_hooks)/sizeof(*jb_sandbox_hooks);i++) {
-        if(c->xnu<jb_sandbox_hooks[i].xnu) continue;
-        size_t slot=ops+(size_t)jb_sandbox_hooks[i].index*8;
-        uint64_t v=kd_u64(c->buf+slot);
-        if(!v) continue;
-        if(dj_code_slot(c,slot)==KD_NONE) return kp_unsupported("Sandbox hook slot is not a code pointer");
-        if(dj_retarget(c,slot,gadget,"Sandbox mac_policy_ops check hook")) return -1;
+    if(dj_code_slot(c,ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*8)==KD_NONE && kd_u64(c->buf+ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*8))
+        return kp_unsupported("mac_policy_ops layout is not the validated one");
+    int hooked=0;
+    for(size_t i=0;i<n;i++) {
+        if(!jb_hook_applies(&hooks[i],c->xnu)) continue;
+        size_t slot=ops+(size_t)hooks[i].index*8;
+        if(!kd_u64(c->buf+slot)) continue;
+        if(dj_code_slot(c,slot)==KD_NONE) return kp_unsupported("mac_policy_ops hook slot is not a code pointer");
+        if(dj_retarget(c,slot,gadget,name)) return -1;
         hooked++;
     }
+    return hooked;
+}
+static int dj_sandbox(struct kd_ctx *c) {
+    if(!memmem(c->buf,c->len,"Seatbelt sandbox policy",23)) { kp_absent("This kernel has no Sandbox policy");return 0; }
+    size_t ops=dj_policy_ops(c,"Seatbelt sandbox policy","Sandbox");
+    if(ops==KD_NONE) return kp_unsupported("No unique Sandbox mac_policy_ops table");
+    if(dj_code_slot(c,ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*8)==KD_NONE)
+        return kp_unsupported("Sandbox mac_policy_ops layout is not the validated one");
+    int hooked=dj_retarget_hooks(c,ops,jb_sandbox_hooks,sizeof(jb_sandbox_hooks)/sizeof(*jb_sandbox_hooks),"Sandbox mac_policy_ops check hook");
+    if(hooked<0) return -1;
     return hooked>=8?0:kp_unsupported("Too few Sandbox check hooks in mac_policy_ops");
+}
+/* Value of xR just before `at`: `adrp; add` (address) or `adrp; ldr` (a
+ * function-pointer slot), optionally signed by PACIZA. */
+static size_t dj_reg_code(const struct kd_ctx *c,size_t at,unsigned r,size_t lo) {
+    for(size_t q=at-4;q+4>lo && q>=at-24;q-=4) {
+        uint32_t w=kd_word(c,q);
+        if((w&0xffffc000)==0xdac10000 && (w&31)==r) continue; /* PAC* xR[, xModifier] */
+        if((w&31)!=r || ((w&0x0a000000)==0x08000000 && !(w&0x00400000))) continue; /* stores keep xR */
+        size_t t;unsigned rd;
+        if((w&0x9f000000)==0x10000000 && kd_address(c,q,&rd,&t) && rd==r) return kd_executable(c,t)?t:KD_NONE;
+        if(kd_address(c,q-4,&rd,&t) && rd==r && kd_executable(c,t)) return t;
+        uint32_t p=kd_word(c,q-4);
+        if((w&0xffc00000)==0xf9400000 && (p&0x9f000000)==0x90000000 && (p&31)==((w>>5)&31)) {
+            uint64_t pc=kd_va(c,q-4);
+            int64_t imm=kd_signed(((uint64_t)(p>>5)&0x7ffff)<<2|((p>>29)&3),21);
+            size_t slot=kd_offset(c,(pc&~UINT64_C(4095))+(uint64_t)imm*4096+((w>>10)&0xfff)*8);
+            return slot==KD_NONE?KD_NONE:dj_code_slot(c,slot);
+        }
+        return KD_NONE;
+    }
+    return KD_NONE;
+}
+/* `str xT,[xB,#imm]` or `stp xT,xT2,[xB,#imm]`: stored register for slot `index`. */
+static unsigned dj_store_slot(uint32_t w,unsigned *base,unsigned index,int any,unsigned *slot) {
+    if((w&0xffc00000)==0xf9000000) {
+        *base=(w>>5)&31;*slot=(w>>10)&0xfff;
+        return (any || *slot==index) ? (w&31) : 32;
+    }
+    if((w&0xffc00000)==0xa9000000) {
+        int imm=(int)((w>>15)&0x7f);if(imm&0x40) imm-=0x80;
+        if(imm<0) return 32;
+        *base=(w>>5)&31;*slot=(unsigned)imm;
+        if(any || *slot==index) return w&31;
+        if(*slot+1==index) { *slot=index;return (w>>10)&31; }
+    }
+    return 32;
+}
+/* AMFI fills its mac_policy_ops at start with `str|stp xHook,[xOps,#index*8]`
+ * stores; the ops base is the register with the most such stores. */
+static size_t dj_amfi_hook(const struct kd_ctx *c,const struct ka_scope *s,unsigned index,unsigned *base_out) {
+    unsigned counts[32]={0},b,slot;
+    for(size_t p=s->code+8;p+4<=s->code_end;p+=4) {
+        unsigned t=dj_store_slot(kd_word(c,p),&b,0,1,&slot);
+        if(t<32 && slot<JB_MPO_COUNT && dj_reg_code(c,p,t,s->code)!=KD_NONE) counts[b]++;
+    }
+    /* Stack stores of callbacks are not the ops table. */
+    unsigned base=0;counts[31]=0;
+    for(unsigned r=1;r<31;r++) if(counts[r]>counts[base]) base=r;
+    if(counts[base]<12) return KD_NONE;
+    *base_out=base;
+    size_t found=KD_NONE;
+    for(size_t p=s->code+8;p+4<=s->code_end;p+=4) {
+        unsigned t=dj_store_slot(kd_word(c,p),&b,index,0,&slot);
+        if(t>=32 || b!=base) continue;
+        size_t fn=dj_reg_code(c,p,t,s->code);
+        if(fn==KD_NONE) continue;
+        if(found!=KD_NONE && found!=fn) return KD_NONE;
+        found=fn;
+    }
+    return found;
+}
+static int dj_amfi_hooks(struct kd_ctx *c,const struct jb_hook *hooks,size_t n,const char *name) {
+    struct ka_scope s;unsigned base=0;int hooked=0;
+    if(ka_scope(c,&s)) return kp_unsupported("No AMFI kext code range");
+    for(size_t i=0;i<n;i++) {
+        if(!jb_hook_applies(&hooks[i],c->xnu)) continue;
+        size_t fn=dj_amfi_hook(c,&s,hooks[i].index,&base);
+        if(fn==KD_NONE) continue;
+        size_t end;
+        /* Keep a BTI landing pad; replacing PACIBSP keeps LR unsigned for the `ret`. */
+        if((kd_word(c,fn)&0xffffff3f)==0xd503241f) fn+=4;
+        if(!kd_exec_bounds(c,fn,NULL,&end) || end-fn<8) return -1;
+        if(kd_add_word(c,fn,0xd2800000,name) || kd_add_word(c,fn+4,0xd65f03c0,name)) return -1;
+        hooked++;
+    }
+    return hooked;
+}
+/* The same MAC hooks in AMFI and Sandbox decide task-port and debugger access. */
+static int dj_policy_pair(struct kd_ctx *c,const struct jb_hook *hooks,size_t n,const char *name) {
+    size_t sandbox=dj_policy_ops(c,"Seatbelt sandbox policy","Sandbox");
+    int a=dj_amfi_hooks(c,hooks,n,name),s=0;
+    if(a<0) return -1;
+    /* Older AMFI builds register a static mac_policy_conf. */
+    size_t amfi=a?KD_NONE:dj_policy_ops(c,"Apple Mobile File Integrity","AMFI");
+    if(amfi!=KD_NONE && (a=dj_retarget_hooks(c,amfi,hooks,n,name))<0) return -1;
+    if(sandbox!=KD_NONE && (s=dj_retarget_hooks(c,sandbox,hooks,n,name))<0) return -1;
+    if(!a && !s) return kp_unsupported("No AMFI or Sandbox implementation of these checks was found");
+    return 0;
 }
 
 struct dj_mask { uint32_t match, mask; };
@@ -616,6 +711,8 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_SANDBOX:return dj_sandbox(c);
     case KP_VM_FAULT_CS:return dj_vm_fault_cs(c);
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(c->buf,c->len,c->xnu,dj_va64,c);
+    case KP_TFP_ANYONE:return dj_policy_pair(c,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");
+    case KP_GET_TASK_ALLOW:return dj_policy_pair(c,jb_debug_hooks,sizeof(jb_debug_hooks)/sizeof(*jb_debug_hooks),"MAC debug check hook");
     default:return kp_unsupported("This jailbreak patch has no ARM64 finder");
     }
 }

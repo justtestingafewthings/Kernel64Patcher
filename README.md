@@ -20,7 +20,7 @@ Use `--list-patches` to list independent long options. On ARM64, `-a` selects AM
 Flags can be combined:
 
 - `-a`: Patch AMFI.
-- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`, `--apfs-root-snapshot`, `--get-task-allow`, `--lwvm-rw`, `--vm-map-enter`, `--dounmount-vnode-rele`, `--nosuid`.
+- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`, `--apfs-root-snapshot`, `--get-task-allow`, `--lwvm-rw`, `--vm-map-enter`, `--dounmount-vnode-rele`, `--nosuid`, `--apfs-sealed-livefs`.
   - A member that is unsupported on the kernel is reported and skipped; naming it explicitly makes it mandatory.
   - Combine with `-a` for code signing.
   - Static kernel patches only take effect on boot paths that skip KPP/KTRR enforcement, such as checkm8 or patched-iBoot boots.
@@ -48,6 +48,7 @@ Flags can be combined:
 - `--nosuid`: Stop `mount_common` from forcing `MNT_NOSUID` on every mount, so setuid binaries work on remounted volumes (iOS/tvOS 11+, watchOS 5+; earlier kernels do not force it).
 - `--sandbox`: Make the Sandbox (Seatbelt) file, mount, process and IOKit check hooks return 0. Label and execve-transition hooks keep containers intact. Hook slots come from xnu's ABI-stable `mac_policy_ops`; chained and PAC pointer metadata is preserved.
 - `--apfs-root-snapshot`: Boot the APFS live filesystem instead of the `com.apple.os.update-` snapshot (iOS/tvOS 11-14, watchOS 4-7). Not applicable on sealed-system-volume kernels.
+- `--apfs-sealed-livefs`: On sealed-system-volume kernels (iOS/tvOS 15+), skip the "Rooting from the live fs of a sealed volume" and "root volume seal is broken" panics, so a modified system volume can boot.
 - `--tfp-anyone`: Let any process get any task port: the AMFI and Sandbox `proc_check_get_task*` / `expose_task` hooks return 0. AMFI's hook functions are found from its `mac_policy_ops` initialisation code.
 - `--get-task-allow`: Let any process debug any process: the AMFI and Sandbox `proc_check_debug` hooks return 0.
 - `--lwvm-rw`: Point LightweightVolumeManager's `PE_i_can_has_kernel_configuration` import at a return-all-ones gadget, so the system partition stays writable (iOS 9.3.2+, watchOS 2.2+). Needs the kernel symbol.

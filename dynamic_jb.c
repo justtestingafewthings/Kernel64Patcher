@@ -972,6 +972,68 @@ static int dj_nosuid(struct kd_ctx *c) {
     return kd_add_word(c,site,w,"mount_common forced MNT_NOSUID");
 }
 
+/* Make every path into the block that loads a quoted panic string unreachable:
+ * branches to it become never-taken forms that keep their target (`cbnz wzr`,
+ * `tbnz wzr`, `cbnz xzr` for b.cond), and a conditional skip over a fall-through
+ * block becomes `b`. Returns the number of guarded blocks, or -1. */
+static int dj_panic_guard(struct kd_ctx *c,const char *needle,const char *name) {
+    size_t strings[4],refs[8];int blocks=0;
+    size_t ns=da_strings(c,needle,strings,4);
+    if(ns==KD_NONE) return kp_unsupported("Ambiguous panic string");
+    for(size_t s=0;s<ns;s++) {
+        if(strings[s]==0 || c->buf[strings[s]]!='"') continue;
+        size_t nr=da_refs(c,strings[s],refs,8);
+        if(nr==KD_NONE) return kp_unsupported("Too many panic string references");
+        for(size_t i=0;i<nr;i++) {
+            size_t start,end,block=refs[i];
+            if(!kd_exec_bounds(c,block,&start,&end)) return -1;
+            int edges=0;
+            /* A log call can fall through into the panic: if nothing branches to the
+             * block, extend it back past that `bl`. */
+            for(int ext=0;ext<3 && !edges;ext++) {
+            if(ext) { if(!da_bl(kd_word(c,block-4))) break; block-=4; }
+            while(block>start+4 && refs[i]-block<64*(size_t)(ext+1)) {
+                uint32_t w=kd_word(c,block-4);
+                if(da_bl(w) || da_b(w) || da_ret(w) || dj_conditional(w) || (w&0xffe0001f)==0xd4200000) break;
+                block-=4;
+            }
+            uint32_t before=kd_word(c,block-4);
+            size_t skip=kd_branch(c,block-4);
+            if((dj_conditional(before) || da_b(before)) && skip!=KD_NONE && skip>refs[i]) {
+                int64_t d=(int64_t)kd_va(c,skip)-(int64_t)kd_va(c,block-4);
+                if(kd_add_word(c,block-4,0x14000000|((uint32_t)(d>>2)&0x03ffffff),name)) return -1;
+                edges++;
+            }
+            /* Panic blocks are often cold code; b.cond/cbz reach +-1MB. */
+            size_t lo=block>start+0x100000?block-0x100000:start,hi=block+0x100000<end?block+0x100000:end;
+            for(size_t q=lo;q<hi;q+=4) {
+                uint32_t w=kd_word(c,q),n;
+                if(!dj_conditional(w) || kd_branch(c,q)!=block) continue;
+                if((w&0x7c000000)==0x34000000) n=w|0x0100001f; /* cb[n]z / tb[n]z -> cbnz/tbnz zr */
+                else n=0xb500001f|(w&0x00ffffe0);
+                if(kd_add_word(c,q,n,name)) return -1;
+                edges++;
+            }
+            }
+            if(!edges) return kp_unsupported("No validated branch into the panic block");
+            blocks++;
+        }
+    }
+    return blocks;
+}
+/* APFS on sealed system volumes (iOS 15+): booting the live filesystem panics
+ * "Rooting from the live fs of a sealed volume is not allowed", and a modified
+ * system volume panics "root volume seal is broken". */
+static int dj_apfs_sealed_livefs(struct kd_ctx *c) {
+    if(c->xnu<8019) { kp_absent("This kernel predates sealed system volumes");return 0; }
+    int a=dj_panic_guard(c,"Rooting from the live fs of a sealed volume","APFS sealed live-fs root panic");
+    if(a<0) return -1;
+    int b=dj_panic_guard(c,"root volume seal is broken","APFS root seal broken panic");
+    if(b<0) return -1;
+    if(!a || !b) return kp_unsupported("No validated APFS sealed-volume panic");
+    return 0;
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -983,6 +1045,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_LWVM_RW:return dj_lwvm_rw(c);
     case KP_DOUNMOUNT_VNODE_RELE:return dj_dounmount_vnode_rele(c);
     case KP_NOSUID:return dj_nosuid(c);
+    case KP_APFS_SEALED_LIVEFS:return dj_apfs_sealed_livefs(c);
     case KP_VM_MAP_ENTER: {
         /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
         int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");

@@ -148,6 +148,34 @@ static int wj_tfp0(struct wk_image *im) {
     return thumb?wj_tfp0_thumb(im,fn):wj_tfp0_arm(im,fn);
 }
 
+/* struct mac_policy_ops slot indexes of the Sandbox check hooks and the first
+ * xnu release whose slot holds that hook (earlier, some slots were label hooks
+ * or reserved). Derived from security/mac_policy.h, xnu-1228 to xnu-12377.
+ * Label, execve-transition and policy-lifecycle hooks are left alone. */
+static const struct { unsigned short index, xnu; } jb_sandbox_hooks[]={
+    {36,1228},  /* file_check_mmap */
+    {82,8019},  /* vnode_check_copyfile */
+    {87,1228},{88,1228},{90,1228},{91,1228}, /* mount_check_mount, _remount, _stat, _umount */
+    {120,2782}, /* vnode_check_rename */
+    {134,4570}, /* vnode_check_trigger_resolve */
+    {158,1228},{162,1228},{167,1228},        /* proc_check_fork, _getauid, _setauid */
+    {245,3789},{248,3789},                   /* vnode_check_getattr, _clone */
+    {249,3248},{250,3248},                   /* proc_check_get_cs_info, _set_cs_info */
+    {252,1228},{253,1228},{254,1228},{255,1228},{256,1228}, /* vnode_check_access .. _deleteextattr */
+    {257,1228},{258,1228},{259,1228},{260,1228},{261,1228}, /* _exchangedata .. _ioctl */
+    {264,1228},{265,1228},{266,1228},{267,1228},{269,1228}, /* _link, _listextattr, _lookup, _open, _readdir */
+    {270,1228},{271,1228},{272,1228},{273,1228},            /* _readlink, _rename_from, _rename_to, _revoke */
+    {275,1228},{276,1228},{277,1228},{278,1228},{279,1228}, /* _setattrlist .. _setowner */
+    {280,1228},{281,1228},{282,1228},{283,1228},{284,1228}, /* _setutimes, _stat, _truncate, _unlink, _write */
+    {303,1228}, /* vnode_notify_create */
+    {312,1699},{316,1699}, /* vnode_check_searchfs, _fsgetpath */
+    {323,4570}, /* vnode_check_lookup_preflight */
+    {334,2782}  /* iokit_check_get_property */
+};
+#define JB_MPO_CRED_LABEL_UPDATE_EXECVE 18
+#define JB_MPO_COUNT_LEGACY 314
+#define JB_MPO_COUNT 335
+
 /* Second component of "root:xnu-MAJOR.MINOR". */
 static unsigned jb_xnu_minor(const unsigned char *b,size_t len) {
     const unsigned char *v=memmem(b,len,"root:xnu-",9);size_t prefix=9;
@@ -372,12 +400,76 @@ static int wj_rootfs_remount(struct wk_image *im) {
     return wk_width(im,rdonly)==2?wk_b(im,"__mac_mount read/write root rejection",rdonly,ok):wj_bw(im,"__mac_mount read/write root rejection",rdonly,ok);
 }
 
+static int wj_in_text(const struct wk_image *im,size_t p,size_t n) {
+    for(size_t i=0;i<im->nmodules;i++) if(wk_in(im->modules[i].text,p,n)) return 1;
+    return 0;
+}
+static int wj_data_word(const struct wk_image *im,const char *name,size_t p,uint32_t value) {
+    if(p==SIZE_MAX || p>im->len || im->len-p<4 || !wk_va(im,p) || wj_in_text(im,p,4)) return -1;
+    unsigned char b[4]={(unsigned char)value,(unsigned char)(value>>8),(unsigned char)(value>>16),(unsigned char)(value>>24)};
+    return kp_add(p,wk_va(im,p),b,4,name,1);
+}
+/* Thumb `movs r0,#0; bx lr` or ARM `mov r0,#0; bx lr`, as a callable pointer. */
+static uint32_t wj_ret0(const struct wk_image *im,int thumb) {
+    for(size_t mi=0;mi<im->nmodules;mi++) {
+        struct wk_range t=im->modules[mi].text;
+        for(size_t p=(t.start+(thumb?1:3))&~(size_t)(thumb?1:3);p+8<=t.end;p+=thumb?2:4) {
+            if(thumb && wk_u16(im,p)==0x2000 && wk_u16(im,p+2)==0x4770) return wk_va(im,p)|1;
+            if(!thumb && read_le32(im->b+p)==0xe3a00000 && read_le32(im->b+p+4)==0xe12fff1e) return wk_va(im,p);
+        }
+    }
+    return 0;
+}
+/* Sandbox's mac_policy_conf {name, fullname, labelnames, count, ops, ...};
+ * iPhone OS 2-3 call it "Seatbelt Policy" with mpc_name "mb". */
+static int wj_sandbox(struct wk_image *im) {
+    int legacy=!memmem(im->b,im->len,"Seatbelt sandbox policy",23);
+    const char *full=legacy?"Seatbelt Policy":"Seatbelt sandbox policy",*shortname=legacy?"":"Sandbox";
+    size_t fs=wk_string(im,full,0),ops=SIZE_MAX,shortlen=strlen(shortname)+1;
+    if(fs==SIZE_MAX) {
+        if(!memmem(im->b,im->len,full,strlen(full))) { kp_absent("This kernel has no Sandbox policy");return 0; }
+        return kp_unsupported("Ambiguous Sandbox policy name");
+    }
+    uint32_t fva=wk_va(im,fs);
+    for(size_t m=0;m<im->nmaps;m++) {
+        size_t start=im->maps[m].off,end=start+im->maps[m].size;
+        for(size_t p=(start+7)&~(size_t)3;p+20<=end;p+=4) {
+            if(read_le32(im->b+p)!=fva || wj_in_text(im,p,4)) continue;
+            uint32_t name=read_le32(im->b+p-4);
+            size_t n=wk_off(im,name);
+            uint32_t labels=read_le32(im->b+p+8);
+            if(n==SIZE_MAX || !labels || labels>8 || (!legacy && (im->len-n<shortlen || memcmp(im->b+n,shortname,shortlen)))) continue;
+            size_t o=wk_off(im,read_le32(im->b+p+12));
+            if(o==SIZE_MAX || im->len-o<JB_MPO_COUNT_LEGACY*4) continue;
+            if(ops!=SIZE_MAX && ops!=o) return kp_unsupported("Ambiguous Sandbox mac_policy_conf");
+            ops=o;
+        }
+    }
+    if(ops==SIZE_MAX) return kp_unsupported("No unique Sandbox mac_policy_ops table");
+    uint32_t execve=read_le32(im->b+ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*4);
+    if(!wj_code(im,wk_off(im,execve&~1u))) return kp_unsupported("Sandbox mac_policy_ops layout is not the validated one");
+    uint32_t gadget=wj_ret0(im,execve&1);
+    if(!gadget) return kp_unsupported("No return-zero gadget in kernel text");
+    unsigned hooked=0;
+    for(size_t i=0;i<sizeof(jb_sandbox_hooks)/sizeof(*jb_sandbox_hooks);i++) {
+        if(im->xnu<jb_sandbox_hooks[i].xnu) continue;
+        size_t slot=ops+(size_t)jb_sandbox_hooks[i].index*4;
+        uint32_t v=read_le32(im->b+slot);
+        if(!v) continue;
+        if(!wj_code(im,wk_off(im,v&~1u))) return kp_unsupported("Sandbox hook slot is not a code pointer");
+        if(wj_data_word(im,"Sandbox mac_policy_ops check hook",slot,gadget)) return -1;
+        hooked++;
+    }
+    return hooked>=8?0:kp_unsupported("Too few Sandbox check hooks in mac_policy_ops");
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
     case KP_TASK_CONVERSION:return wj_task_conversion(im);
     case KP_CONVERT_PORT_TO_MAP:return wj_convert_port_to_map(im);
     case KP_ROOTFS_REMOUNT:return wj_rootfs_remount(im);
+    case KP_SANDBOX:return wj_sandbox(im);
     default:return kp_unsupported("This jailbreak patch has no ARM32 finder");
     }
 }

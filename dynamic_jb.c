@@ -21,8 +21,49 @@ static size_t dj_code_slot(const struct kd_ctx *c,size_t p) {
     return t!=KD_NONE && kd_executable(c,t) ? t : KD_NONE;
 }
 static int dj_data_region(const struct kd_region *r) {
+    /* Legacy prelinked kexts keep their data inside the non-executable __PRELINK_TEXT
+     * container; their code sections are separate executable regions. */
     return !r->executable && strcmp(r->name,"__LINKEDIT") && strcmp(r->name,"__TEXT") &&
-           strncmp(r->name,"__PRELINK",9);
+           strcmp(r->name,"__PRELINK_INFO");
+}
+
+static int dj_in_data(const struct kd_ctx *c,size_t p,size_t n) {
+    if(kd_exec_bounds(c,p,NULL,NULL) || kd_exec_bounds(c,p+n-1,NULL,NULL)) return 0;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(dj_data_region(r) && p>=r->off && p-r->off<r->size && n<=r->off+r->size-p) return 1;
+    }
+    return 0;
+}
+/* Point a raw, tagged or chained pointer slot at `target`, keeping the chain
+ * link, authentication key and diversity bits of chained fixups. */
+static int dj_retarget(struct kd_ctx *c,size_t slot,size_t target,const char *name) {
+    if(!dj_in_data(c,slot,8) || dj_slot(c,slot)==KD_NONE) return -1;
+    uint64_t v=kd_u64(c->buf+slot),va=kd_va(c,target),base=kd_va(c,0),out;
+    if(va==UINT64_MAX || base==UINT64_MAX || va<base) return -1;
+    if(v>>48==0xffff) out=va;
+    else if((v&UINT64_C(0xffff00000000))==UINT64_C(0xfff000000000)) out=(v&~UINT64_C(0xffffffffffff))|(va&UINT64_C(0xffffffffffff));
+    else {
+        uint64_t mask=dj_fileset(c)?0x3fffffff:(v>>63)?0xffffffff:(UINT64_C(1)<<43)-1;
+        if(va-base>mask) return -1;
+        out=(v&~mask)|(va-base);
+    }
+    unsigned char b[8];
+    for(unsigned i=0;i<8;i++) b[i]=(unsigned char)(out>>(8*i));
+    if(dj_slot(c,slot)!=target && dj_ptr(c,out)!=target) return -1;
+    return kp_add(slot,kd_va(c,slot),b,8,name,1);
+}
+/* `mov x0|w0,#0; ret` in kernel text. */
+static size_t dj_ret0(const struct kd_ctx *c) {
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+3)&~(size_t)3;p+8<=r->off+r->size;p+=4) {
+            uint32_t w=kd_word(c,p);
+            if((w==0xd2800000 || w==0x52800000) && kd_word(c,p+4)==0xd65f03c0) return p;
+        }
+    }
+    return KD_NONE;
 }
 
 /* mach_trap_table: argument counts identify traps 0, 31 (mach_msg), 45 and 46. */
@@ -374,12 +415,54 @@ static int dj_rootfs_remount(struct kd_ctx *c) {
     return kd_add_word(c,rdonly,ro,"__mac_mount read/write root rejection");
 }
 
+/* Sandbox's mac_policy_conf {name, fullname, labelnames, labelname_count, ops, ...}
+ * is the data slot pair pointing at "Sandbox" and "Seatbelt sandbox policy". */
+static size_t dj_sandbox_ops(const struct kd_ctx *c) {
+    const char full[]="Seatbelt sandbox policy",shortname[]="Sandbox";
+    size_t found=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!dj_data_region(r)) continue;
+        for(size_t p=(r->off+15)&~(size_t)7;p+40<=r->off+r->size;p+=8) {
+            size_t s=dj_slot(c,p);
+            if(s==KD_NONE || c->len-s<sizeof(full) || memcmp(c->buf+s,full,sizeof(full))) continue;
+            size_t n=dj_slot(c,p-8);
+            if(n==KD_NONE || c->len-n<sizeof(shortname) || memcmp(c->buf+n,shortname,sizeof(shortname))) continue;
+            size_t ops=dj_slot(c,p+24);
+            if(ops==KD_NONE || !dj_in_data(c,ops,JB_MPO_COUNT*8)) continue;
+            if(found!=KD_NONE && found!=ops) return KD_NONE;
+            found=ops;
+        }
+    }
+    return found;
+}
+static int dj_sandbox(struct kd_ctx *c) {
+    if(!memmem(c->buf,c->len,"Seatbelt sandbox policy",23)) { kp_absent("This kernel has no Sandbox policy");return 0; }
+    size_t ops=dj_sandbox_ops(c),gadget=dj_ret0(c);
+    if(ops==KD_NONE) return kp_unsupported("No unique Sandbox mac_policy_ops table");
+    if(gadget==KD_NONE) return kp_unsupported("No return-zero gadget in kernel text");
+    if(dj_code_slot(c,ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*8)==KD_NONE)
+        return kp_unsupported("Sandbox mac_policy_ops layout is not the validated one");
+    unsigned hooked=0;
+    for(size_t i=0;i<sizeof(jb_sandbox_hooks)/sizeof(*jb_sandbox_hooks);i++) {
+        if(c->xnu<jb_sandbox_hooks[i].xnu) continue;
+        size_t slot=ops+(size_t)jb_sandbox_hooks[i].index*8;
+        uint64_t v=kd_u64(c->buf+slot);
+        if(!v) continue;
+        if(dj_code_slot(c,slot)==KD_NONE) return kp_unsupported("Sandbox hook slot is not a code pointer");
+        if(dj_retarget(c,slot,gadget,"Sandbox mac_policy_ops check hook")) return -1;
+        hooked++;
+    }
+    return hooked>=8?0:kp_unsupported("Too few Sandbox check hooks in mac_policy_ops");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
     case KP_TASK_CONVERSION:return dj_task_conversion(c);
     case KP_CONVERT_PORT_TO_MAP:return dj_convert_port_to_map(c);
     case KP_ROOTFS_REMOUNT:return dj_rootfs_remount(c);
+    case KP_SANDBOX:return dj_sandbox(c);
     default:return kp_unsupported("This jailbreak patch has no ARM64 finder");
     }
 }

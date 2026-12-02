@@ -152,27 +152,29 @@ static int wj_tfp0(struct wk_image *im) {
  * xnu release whose slot holds that hook (earlier, some slots were label hooks
  * or reserved). Derived from security/mac_policy.h, xnu-1228 to xnu-12377.
  * Label, execve-transition and policy-lifecycle hooks are left alone. */
+/* `until` is the first xnu where the slot no longer holds the hook (0: none). */
 struct jb_hook { unsigned short index, xnu, until; };
+#define JB_HOOK(i,x) {i,x,0}
 static int jb_hook_applies(const struct jb_hook *h,unsigned xnu) { return xnu>=h->xnu && (!h->until || xnu<h->until); }
 static const struct jb_hook jb_sandbox_hooks[]={
-    {36,1228},  /* file_check_mmap */
-    {82,8019},  /* vnode_check_copyfile */
-    {87,1228},{88,1228},{90,1228},{91,1228}, /* mount_check_mount, _remount, _stat, _umount */
-    {120,2782}, /* vnode_check_rename */
-    {134,4570}, /* vnode_check_trigger_resolve */
-    {158,1228},{162,1228},{167,1228},        /* proc_check_fork, _getauid, _setauid */
-    {245,3789},{248,3789},                   /* vnode_check_getattr, _clone */
-    {249,3248},{250,3248},                   /* proc_check_get_cs_info, _set_cs_info */
-    {252,1228},{253,1228},{254,1228},{255,1228},{256,1228}, /* vnode_check_access .. _deleteextattr */
-    {257,1228},{258,1228},{259,1228},{260,1228},{261,1228}, /* _exchangedata .. _ioctl */
-    {264,1228},{265,1228},{266,1228},{267,1228},{269,1228}, /* _link, _listextattr, _lookup, _open, _readdir */
-    {270,1228},{271,1228},{272,1228},{273,1228},            /* _readlink, _rename_from, _rename_to, _revoke */
-    {275,1228},{276,1228},{277,1228},{278,1228},{279,1228}, /* _setattrlist .. _setowner */
-    {280,1228},{281,1228},{282,1228},{283,1228},{284,1228}, /* _setutimes, _stat, _truncate, _unlink, _write */
-    {303,1228}, /* vnode_notify_create */
-    {312,1699},{316,1699}, /* vnode_check_searchfs, _fsgetpath */
-    {323,4570}, /* vnode_check_lookup_preflight */
-    {334,2782}  /* iokit_check_get_property */
+    JB_HOOK(36,1228),  /* file_check_mmap */
+    JB_HOOK(82,8019),  /* vnode_check_copyfile */
+    JB_HOOK(87,1228),JB_HOOK(88,1228),JB_HOOK(90,1228),JB_HOOK(91,1228), /* mount_check_mount, _remount, _stat, _umount */
+    JB_HOOK(120,2782), /* vnode_check_rename */
+    JB_HOOK(134,4570), /* vnode_check_trigger_resolve */
+    JB_HOOK(158,1228),JB_HOOK(162,1228),JB_HOOK(167,1228), /* proc_check_fork, _getauid, _setauid */
+    JB_HOOK(245,3789),JB_HOOK(248,3789),                   /* vnode_check_getattr, _clone */
+    JB_HOOK(249,3248),JB_HOOK(250,3248),                   /* proc_check_get_cs_info, _set_cs_info */
+    JB_HOOK(252,1228),JB_HOOK(253,1228),JB_HOOK(254,1228),JB_HOOK(255,1228),JB_HOOK(256,1228), /* vnode_check_access .. _deleteextattr */
+    JB_HOOK(257,1228),JB_HOOK(258,1228),JB_HOOK(259,1228),JB_HOOK(260,1228),JB_HOOK(261,1228), /* _exchangedata .. _ioctl */
+    JB_HOOK(264,1228),JB_HOOK(265,1228),JB_HOOK(266,1228),JB_HOOK(267,1228),JB_HOOK(269,1228), /* _link, _listextattr, _lookup, _open, _readdir */
+    JB_HOOK(270,1228),JB_HOOK(271,1228),JB_HOOK(272,1228),JB_HOOK(273,1228),                   /* _readlink, _rename_from, _rename_to, _revoke */
+    JB_HOOK(275,1228),JB_HOOK(276,1228),JB_HOOK(277,1228),JB_HOOK(278,1228),JB_HOOK(279,1228), /* _setattrlist .. _setowner */
+    JB_HOOK(280,1228),JB_HOOK(281,1228),JB_HOOK(282,1228),JB_HOOK(283,1228),JB_HOOK(284,1228), /* _setutimes, _stat, _truncate, _unlink, _write */
+    JB_HOOK(303,1228), /* vnode_notify_create */
+    JB_HOOK(312,1699),JB_HOOK(316,1699), /* vnode_check_searchfs, _fsgetpath */
+    JB_HOOK(323,4570), /* vnode_check_lookup_preflight */
+    JB_HOOK(334,2782)  /* iokit_check_get_property */
 };
 /* Task-port checks (task_for_pid-allow / get-task-allow) and the ptrace check.
  * Removed hooks become reserved slots; slot 125 becomes
@@ -184,7 +186,6 @@ static const struct jb_hook jb_task_hooks[]={
     {74,8019,0}                      /* proc_check_get_task_special_port */
 };
 static const struct jb_hook jb_debug_hooks[]={{157,1228,0}}; /* proc_check_debug */
-/* Sandbox hook slots exist from the given xnu onward; no upper bound. */
 #define JB_MPO_CRED_LABEL_UPDATE_EXECVE 18
 #define JB_MPO_COUNT_LEGACY 314
 #define JB_MPO_COUNT 335

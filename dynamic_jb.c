@@ -567,6 +567,7 @@ static int dj_tb_low(uint32_t w,unsigned bit) {
 /* TBNZ -> never taken (`tbnz wzr`); TBZ -> always taken (`tbz wzr`). */
 static uint32_t dj_tb_decided(uint32_t w) { return w|31; }
 
+static int dj_wx_from_trap(struct kd_ctx *c,unsigned trap,const char *name);
 /* vm_map_protect's W+X fall-through clears VM_PROT_EXECUTE from new_prot: `and wP,wP,#~4`. */
 static int dj_strips_exec(const struct kd_ctx *c,size_t p,unsigned prot) {
     /* A W^X log call can precede the strip. */
@@ -618,7 +619,8 @@ static int dj_vm_map_protect(struct kd_ctx *c) {
             if(dj_matches(c,p,inl,2)) {
                 /* iOS 15.2-15.7 inline: [and/tst 0x800000] {orr; and 0xfffffffb; cmp 0 | ccmp; and} csel. */
                 size_t q=p+8;uint32_t w=kd_word(c,q);
-                if((w&0xfffffe10)==0x12090000 || (w&0xfffffe1f)==0xf269001f) q+=4;
+                /* `used_for_jit` is a single bit whose position moves between releases. */
+                if((w&0xff80fc00)==0x12000000 || (w&0xffc0fc1f)==0xf240001f) q+=4;
                 if((kd_word(c,q)&0xfff0fe10)==0x2a000000 && (kd_word(c,q+4)&0xfffffe10)==0x121d7a00 &&
                    (kd_word(c,q+8)&0xfffffe1f)==0x7100001f) q+=12;
                 else if((kd_word(c,q)&0xfffffe1f)==0x7a400800 && (kd_word(c,q+4)&0xfffffe10)==0x121d7a00) q+=8;
@@ -634,7 +636,12 @@ static int dj_vm_map_protect(struct kd_ctx *c) {
             }
         }
     }
-    if(!count) return kp_unsupported("No validated vm_map_protect W^X check");
+    if(!count) {
+        /* mach_vm_protect (trap 14) -> vm_map_protect on any release. */
+        int rc=dj_wx_from_trap(c,14,"vm_map W^X execute strip");
+        if(rc<0) return -1;
+        return rc?0:kp_unsupported("No validated vm_map_protect W^X check");
+    }
     for(size_t i=0;i<count;i++) {
         size_t site=sites[i];uint32_t w=kd_word(c,site);
         if(kinds[i]==100) { if(kd_add_word(c,site,dj_tb_decided(w),"vm_map W^X check")) return -1;continue; }
@@ -648,6 +655,88 @@ static int dj_vm_map_protect(struct kd_ctx *c) {
     return 0;
 }
 
+/* Version-independent W^X strip: `and wT,wP,#~VM_PROT_EXECUTE` near a test of
+ * both VM_PROT_WRITE and VM_PROT_EXECUTE in wP (`and #6`, `mvn`+`tst #6`,
+ * `bics` with 6, or `tbz` on bits 1 and 2). Rewritten as `orr wT,wP,wzr`,
+ * which keeps execute and is never emitted by compilers. */
+static int dj_wx_test(const struct kd_ctx *c,size_t q,unsigned p) {
+    uint32_t w=kd_word(c,q);
+    if((w&0xfffffc00)==0x121f0400 && ((w>>5)&31)==p) return 1;           /* and wX,wP,#6 */
+    if((w&0xffe0ffe0)==0x2a2003e0 && ((w>>16)&31)==p) return 1;          /* mvn wX,wP */
+    if((w&0x9fe0fc00)==0x0a200000 && ((w>>16)&31)==p) return 1;          /* bic[s] wD,wM,wP (M = 6) */
+    return 0;
+}
+static size_t dj_wx_strips(const struct kd_ctx *c,size_t fn,size_t limit,size_t *out,size_t cap) {
+    size_t count=0,end;
+    if(!kd_exec_bounds(c,fn,NULL,&end)) return 0;
+    if(end>fn+limit) end=fn+limit;
+    for(size_t q=fn;q+4<=end;q+=4) {
+        uint32_t w=kd_word(c,q);unsigned t,p;
+        if((w&0xfffffc00)==0x121d7800) { t=w&31;p=(w>>5)&31; }
+        else if((w&0xfffffc00)==0x2a1f0000) { t=w&31;p=(w>>5)&31; }  /* already patched */
+        else continue;
+        int tested=0;
+        /* A W^X log call can sit between the test and the strip. */
+        for(size_t z=q>fn+0x80?q-0x80:fn;z<q+40 && z+4<=end;z+=4) tested|=dj_wx_test(c,z,p);
+        /* Or `tbz wP,#1` and `tbz wP,#2` that both skip past the strip. */
+        unsigned skips=0;
+        for(size_t z=q>fn+0x100?q-0x100:fn;z<q;z+=4) {
+            uint32_t v=kd_word(c,z);size_t to;
+            if((v&0xfff8001f)==(0x36080000|p) && (to=kd_branch(c,z))!=KD_NONE && to>q) skips|=2;
+            if((v&0xfff8001f)==(0x36100000|p) && (to=kd_branch(c,z))!=KD_NONE && to>q) skips|=4;
+        }
+        if(!tested && skips!=6) continue;
+        (void)t;
+        if(count<cap) out[count++]=q;
+    }
+    return count;
+}
+/* Direct calls and tail calls made by the function at `fn`. */
+static size_t dj_callees(const struct kd_ctx *c,size_t fn,size_t *out,size_t cap) {
+    size_t n=0,end;
+    if(!kd_exec_bounds(c,fn,NULL,&end)) return 0;
+    for(size_t q=fn;q+4<=end && q<fn+0x800 && n<cap;q+=4) {
+        uint32_t w=kd_word(c,q),after=kd_word(c,q+4);
+        /* Early returns are common; stop only where the next function begins. */
+        if(da_ret(w) && (kd_prologue(after) || (after&0xffc003ff)==0xd10003ff)) break;
+        if(!da_bl(w) && !da_b(w)) continue;
+        size_t t=kd_branch(c,q);
+        /* A `b` leaving the function is a tail call. */
+        if(t!=KD_NONE && (da_bl(w) || t<fn || t>=fn+0x800)) out[n++]=t;
+    }
+    return n;
+}
+/* Relax every W^X strip in a Mach trap's call tree (depth 3); returns how many. */
+static int dj_wx_from_trap(struct kd_ctx *c,unsigned trap,const char *name) {
+    static size_t level[1024],next[1024],seen[4096];
+    size_t nl=1,nn,ns=0,done[32],nd=0;int patched=0;
+    level[0]=dj_trap(c,trap);
+    if(level[0]==KD_NONE) return 0;
+    for(unsigned depth=0;depth<4 && nl;depth++,nl=nn) {
+        nn=0;
+        for(size_t i=0;i<nl;i++) {
+            int dup=0;
+            for(size_t j=0;j<ns;j++) dup|=seen[j]==level[i];
+            if(dup) continue;
+            if(ns<4096) seen[ns++]=level[i];
+            size_t strips[8],n=dj_wx_strips(c,level[i],0x2000,strips,8);
+            for(size_t j=0;j<n;j++) {
+                int again=0;
+                for(size_t d=0;d<nd;d++) again|=done[d]==strips[j];
+                if(again) continue;
+                if(nd<32) done[nd++]=strips[j];
+                uint32_t w=kd_word(c,strips[j]);
+                if(kd_add_word(c,strips[j],0x2a1f0000|(((w>>5)&31)<<5)|(w&31),name)) return -1;
+                patched++;
+            }
+            size_t calls[128],k=dj_callees(c,level[i],calls,128);
+            for(size_t j=0;j<k && nn<1024;j++) next[nn++]=calls[j];
+        }
+        memcpy(level,next,nn*sizeof(*next));
+    }
+    return patched;
+}
+
 /* vm_fault_enter: `if (cs_bypass) { cs_violation = FALSE; ... }` is guarded by
  * a TBZ/CBZ that skips the bypass block; never taking it bypasses validation. */
 static uint32_t dj_never(uint32_t w) {
@@ -655,6 +744,50 @@ static uint32_t dj_never(uint32_t w) {
     return (w&0x80ffffe0)|0x3500001f;
 }
 static int dj_never_taken(uint32_t w) { return ((w&0x7f000000)==0x37000000 || (w&0x7f000000)==0x35000000) && (w&31)==31; }
+/* cs_invalid_page() (standalone or inlined into vm_fault_enter):
+ *   tbnz wF,#9 -> CS_KILLED store `orr wF,wF,#0x1000000`, kill, reject
+ *   tbnz wF,#8 -> CS_HARD: reject the page
+ * with threadsignal(thread, SIGKILL=9, EXC_BAD_ACCESS=1) on the kill path.
+ * Both tests become `tbnz wzr` (or `tbz wzr` for inverted skips), so the page
+ * is never rejected and the process is never killed. */
+static int dj_cs_flag_test(uint32_t w,unsigned bit,unsigned f) {
+    return (w&0x7ef8001f)==(0x36000000|(bit<<19)|f) || ((w&0x7ef8001f)==(0x36000000|(bit<<19)|31));
+}
+static int dj_cs_invalid_page(struct kd_ctx *c) {
+    unsigned sites=0;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        size_t lo=r->off,hi=r->off+r->size;
+        for(size_t p=(lo+0x80+3)&~(size_t)3;p+0x100<=hi;p+=4) {
+            uint32_t orr=kd_word(c,p);
+            if((orr&0xfffffc00)!=0x32080000 || (orr&31)!=((orr>>5)&31)) continue;
+            unsigned f=orr&31;int sig=0;
+            for(size_t q=p;q<p+0x100;q+=4) {
+                uint32_t a=kd_word(c,q),b=kd_word(c,q+4);
+                if((a==0x52800121 && (b==0x52800022 || b==0x320003e2)) || ((a==0x52800022 || a==0x320003e2) && b==0x52800121)) sig=1;
+            }
+            if(!sig) continue;
+            /* CS_KILL: `tbnz wF,#9,orr` or `tbz wF,#9,skip` falling into it. */
+            size_t kill=KD_NONE,hard=KD_NONE;
+            for(size_t q=p-0x80;q<p;q+=4) {
+                uint32_t w=kd_word(c,q);
+                if(dj_cs_flag_test(w,9,f) && ((w&0x01000000)?kd_branch(c,q)==p:kd_branch(c,q)>p)) kill=q;
+            }
+            if(kill==KD_NONE) continue;
+            for(size_t q=kill-0x20;q<kill+0x40;q+=4)
+                if(q!=kill && dj_cs_flag_test(kd_word(c,q),8,f) && (kd_word(c,q)&0x01000000)) { hard=q;break; }
+            for(size_t s=0;s<2;s++) {
+                size_t q=s?hard:kill;
+                if(q==KD_NONE) continue;
+                uint32_t w=kd_word(c,q);
+                if(kd_add_word(c,q,(w&0xffffffe0)|31,"cs_invalid_page CS_KILL/CS_HARD test")) return -1;
+            }
+            sites++;
+        }
+    }
+    return sites?0:kp_unsupported("No validated vm_fault_enter guard or cs_invalid_page");
+}
 static int dj_vm_fault_cs(struct kd_ctx *c) {
     size_t site=KD_NONE;
     for(size_t i=0;i<c->region_count;i++) {
@@ -697,7 +830,7 @@ static int dj_vm_fault_cs(struct kd_ctx *c) {
             site=hit;
         }
     }
-    if(site==KD_NONE) return kp_unsupported("No validated vm_fault_enter cs_bypass guard");
+    if(site==KD_NONE) return dj_cs_invalid_page(c);
     uint32_t w=kd_word(c,site);
     return kd_add_word(c,site,dj_never_taken(w)?w:dj_never(w),"vm_fault_enter cs_bypass guard");
 }
@@ -753,6 +886,13 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_SANDBOX:return dj_sandbox(c);
     case KP_VM_FAULT_CS:return dj_vm_fault_cs(c);
     case KP_LWVM_RW:return dj_lwvm_rw(c);
+    case KP_VM_MAP_ENTER: {
+        /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
+        int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");
+        if(!rc) rc=dj_wx_from_trap(c,15,"vm_map W^X execute strip"); /* mach_vm_map */
+        if(rc<0) return -1;
+        return rc?0:kp_unsupported("No validated vm_map_enter W^X strip");
+    }
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(c->buf,c->len,c->xnu,dj_va64,c);
     case KP_TFP_ANYONE:return dj_policy_pair(c,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");
     case KP_GET_TASK_ALLOW:return dj_policy_pair(c,jb_debug_hooks,sizeof(jb_debug_hooks)/sizeof(*jb_debug_hooks),"MAC debug check hook");

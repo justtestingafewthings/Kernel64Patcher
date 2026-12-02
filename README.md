@@ -20,7 +20,7 @@ Use `--list-patches` to list independent long options. On ARM64, `-a` selects AM
 Flags can be combined:
 
 - `-a`: Patch AMFI.
-- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`, `--apfs-root-snapshot`, `--get-task-allow`, `--lwvm-rw`.
+- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`, `--apfs-root-snapshot`, `--get-task-allow`, `--lwvm-rw`, `--vm-map-enter`.
   - A member that is unsupported on the kernel is reported and skipped; naming it explicitly makes it mandatory.
   - Combine with `-a` for code signing.
   - Static kernel patches only take effect on boot paths that skip KPP/KTRR enforcement, such as checkm8 or patched-iBoot boots.
@@ -33,8 +33,9 @@ Flags can be combined:
 - `--apfs-mount-auth`: Bypass the validated APFS kernel-task mount authorization check.
 - `--apfs-remount`: Bypass the validated APFS root-volume read/write remount check.
 - `--fairplay-validation`: Bypass the validated legacy FairPlay executable-validation path.
-- `--vm-map-protection`: Bypass the validated `vm_map` protection guards. On ARM32 iPhone OS 2.0 this is the maximum-protection guard. On ARM64 iOS 12+ and tvOS it is the W^X execute strip in `vm_map_protect` (and `vm_map_enter` where it is inlined), plus `map_disallow_new_exec`.
-- `--vm-fault-cs`: Take `vm_fault_enter`'s code-signing bypass path for every page (ARM64 iOS 12+ and tvOS).
+- `--vm-map-protection`: Bypass the validated `vm_map` protection guards. On ARM32 iPhone OS 2.0 this is the maximum-protection guard. On ARM64 (iOS 7+ and tvOS) it is the W^X execute strip in `vm_map_protect` (and `vm_map_enter` where it is inlined), plus `map_disallow_new_exec`.
+- `--vm-map-enter`: Keep execute permission on new writable mappings: the W^X execute strip reached from `mach_vm_allocate`/`mach_vm_map` (ARM64 iOS 7+ and tvOS).
+- `--vm-fault-cs`: Take `vm_fault_enter`'s code-signing bypass path for every page (ARM64 iOS 12+ and tvOS). On iOS/tvOS 10–11 the inlined `cs_invalid_page` CS_KILL and CS_HARD tests are disabled instead, so invalid pages are neither rejected nor fatal.
 - `--amfi-vnode-validation`: Bypass the validated legacy AMFI vnode-signature checks.
 - `--legacy-cs-validation`: Bypass the validated legacy code-signature result path.
 - `--nvram-kernel-only`: Permit reads and writes of kernel-only NVRAM variables.

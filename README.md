@@ -29,7 +29,8 @@ Flags can be combined:
 - `--apfs-mount-auth`: Bypass the validated APFS kernel-task mount authorization check.
 - `--apfs-remount`: Bypass the validated APFS root-volume read/write remount check.
 - `--fairplay-validation`: Bypass the validated legacy FairPlay executable-validation path.
-- `--vm-map-protection`: Bypass the validated legacy `vm_map` maximum-protection guard.
+- `--vm-map-protection`: Bypass the validated `vm_map` protection guards. On ARM32 iPhone OS 2.0 this is the maximum-protection guard. On ARM64 iOS 12+ and tvOS it is the W^X execute strip in `vm_map_protect` (and `vm_map_enter` where it is inlined), plus `map_disallow_new_exec`.
+- `--vm-fault-cs`: Take `vm_fault_enter`'s code-signing bypass path for every page (ARM64 iOS 12+ and tvOS).
 - `--amfi-vnode-validation`: Bypass the validated legacy AMFI vnode-signature checks.
 - `--legacy-cs-validation`: Bypass the validated legacy code-signature result path.
 - `--nvram-kernel-only`: Permit reads and writes of kernel-only NVRAM variables.

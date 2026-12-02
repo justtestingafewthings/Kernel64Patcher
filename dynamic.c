@@ -298,7 +298,7 @@ static int patch_dynamic_kernel(unsigned char *buf,size_t len,uint64_t selection
         else if(id==KP_FAIRPLAY_VALIDATION) {
             kp_absent("This legacy FairPlay policy applies to ARM iPhone OS kernels");rc=0;
         }
-        else if(id==KP_VM_MAP_PROTECTION) { kp_absent("This legacy vm_map guard applies to ARM iPhone OS 2.0 kernels");rc=0; }
+        else if(id==KP_VM_MAP_PROTECTION) rc=dj_vm_map_protect(c);
         else if(id==KP_AMFI_VNODE_VALIDATION || id==KP_LEGACY_CS_VALIDATION) {
             kp_absent("This legacy iPhone OS 2.0 policy applies to ARM kernels");rc=0;
         }

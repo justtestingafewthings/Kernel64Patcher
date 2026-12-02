@@ -456,6 +456,156 @@ static int dj_sandbox(struct kd_ctx *c) {
     return hooked>=8?0:kp_unsupported("Too few Sandbox check hooks in mac_policy_ops");
 }
 
+struct dj_mask { uint32_t match, mask; };
+static int dj_matches(const struct kd_ctx *c,size_t p,const struct dj_mask *m,size_t n) {
+    for(size_t i=0;i<n;i++) if((kd_word(c,p+4*i)&m[i].mask)!=m[i].match) return 0;
+    return 1;
+}
+/* b.ne, or the `b.al` written by a previous run. */
+static int dj_bne_or_al(uint32_t w) { return (w&0xff00001f)==0x54000001 || (w&0xff00001f)==0x5400000e; }
+static uint32_t dj_bal(uint32_t w) { return (w&0xffffffe0)|0xe; }
+/* tb[n]z wN,#bit with N<16, or a previous run's tb[n]z wzr. */
+static int dj_tb_low(uint32_t w,unsigned bit) {
+    return (w&0xfef80000)==(0x36000000|(bit<<19)) && (!(w&0x10) || (w&31)==31);
+}
+/* TBNZ -> never taken (`tbnz wzr`); TBZ -> always taken (`tbz wzr`). */
+static uint32_t dj_tb_decided(uint32_t w) { return w|31; }
+
+/* vm_map_protect's W+X fall-through clears VM_PROT_EXECUTE from new_prot: `and wP,wP,#~4`. */
+static int dj_strips_exec(const struct kd_ctx *c,size_t p,unsigned prot) {
+    /* A W^X log call can precede the strip. */
+    for(size_t q=p;q<p+0x80;q+=4) {
+        uint32_t w=kd_word(c,q);
+        if((w&0xfffffc00)==0x121d7800 && (w&31)==prot && ((w>>5)&31)==prot) return 1;
+        if(da_ret(w)) return 0;
+    }
+    return 0;
+}
+/* After the W^X branch, `tb[n]z wN,#9` tests map->map_disallow_new_exec. */
+static int dj_vm_map_protect_exec(struct kd_ctx *c,size_t target) {
+    for(size_t q=target;q<target+32;q+=4)
+        if(dj_tb_low(kd_word(c,q),9))
+            return kd_add_word(c,q,dj_tb_decided(kd_word(c,q)),"vm_map_protect map_disallow_new_exec");
+    return 0;
+}
+/* vm_map_protect strips VM_PROT_EXECUTE from W+X requests unless the entry is
+ * used_for_jit. KPF-derived shapes from iOS 12 to 27: the W+X test's b.ne becomes b.al. */
+static int dj_vm_map_protect(struct kd_ctx *c) {
+    static const struct dj_mask old[]={{0x121f0600,0xfffffe10},{0x7100181f,0xfffffe1f},{0x54000000,0xff000000},{0x37a80000,0xfff80010}};
+    static const struct dj_mask mvn_tbnz[]={{0x2a3003e0,0xfff0fff0},{0x721f041f,0xfffffe1f},{0x54000000,0xff000000},{0x37a80000,0xffe80010}};
+    static const struct dj_mask mvn_cbnz[]={{0x2a3003e0,0xfff0fff0},{0x721f041f,0xfffffe1f},{0x54000000,0xff000000},{0x35000000,0xff000010}};
+    static const struct dj_mask bics[]={{0x6a30001f,0xfff0fc1f},{0x54000000,0xff000000},{0x37a00000,0xffe00010}};
+    static const struct dj_mask tv264[]={{0xf9400800,0xfffffc00},{0x528000c0,0xffffffe0},{0x0a200000,0xffe0fc00},
+        {0x120a0000,0xfffffc00},{0x7100001f,0xfffffc1f},{0x7a400800,0xfffffe1f},{0x54000000,0xff000000}};
+    static const struct dj_mask v27[]={{0x37280000,0xfff80000},{0x52800000,0xffffffff},{0x14000000,0xfc000000},
+        {0x37100000,0xfff80000},{0x52800000,0xffffffff},{0x36080000,0xfff80000}};
+    static const struct dj_mask inl[]={{0x2a3003e0,0xfff0fff0},{0x121f0400,0xfffffe10}};
+    /* `prot` is the instruction whose Rn (5) or Rm (16) field holds new_prot. */
+    static const struct { const struct dj_mask *m; size_t n, branch, prot, shift; } shapes[]={
+        {old,4,2,0,5},{mvn_tbnz,4,2,0,16},{mvn_cbnz,4,2,0,16},{bics,3,1,0,16},{tv264,7,6,2,16}};
+    /* vm_map_enter can inline the same W^X strip; every validated site is relaxed. */
+    size_t sites[4],kinds[4],count=0;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+3)&~(size_t)3;p+32<=r->off+r->size;p+=4) {
+            for(size_t s=0;s<sizeof(shapes)/sizeof(*shapes);s++)
+                if(dj_matches(c,p,shapes[s].m,shapes[s].n) && dj_bne_or_al(kd_word(c,p+4*shapes[s].branch)) &&
+                   dj_strips_exec(c,p+4*shapes[s].n,(kd_word(c,p+4*shapes[s].prot)>>shapes[s].shift)&31)) {
+                    if(count==4) return kp_unsupported("Too many vm_map W^X checks");
+                    sites[count]=p+4*shapes[s].branch;kinds[count++]=1;
+                }
+            if(dj_matches(c,p,v27,6) || (dj_matches(c,p+4,v27+1,5) && (kd_word(c,p)&0xfff8001f)==0x3728001f)) {
+                if(count==4) return kp_unsupported("Too many vm_map W^X checks");
+                sites[count]=p;kinds[count++]=100;
+            }
+            if(dj_matches(c,p,inl,2)) {
+                /* iOS 15.2-15.7 inline: [and/tst 0x800000] {orr; and 0xfffffffb; cmp 0 | ccmp; and} csel. */
+                size_t q=p+8;uint32_t w=kd_word(c,q);
+                if((w&0xfffffe10)==0x12090000 || (w&0xfffffe1f)==0xf269001f) q+=4;
+                if((kd_word(c,q)&0xfff0fe10)==0x2a000000 && (kd_word(c,q+4)&0xfffffe10)==0x121d7a00 &&
+                   (kd_word(c,q+8)&0xfffffe1f)==0x7100001f) q+=12;
+                else if((kd_word(c,q)&0xfffffe1f)==0x7a400800 && (kd_word(c,q+4)&0xfffffe10)==0x121d7a00) q+=8;
+                else continue;
+                uint32_t op=kd_word(c,q);unsigned d=op&31,keep;
+                if((op&0xfff0fe10)==0x1a900010) keep=(op>>16)&31;
+                else if((op&0xfff0fe10)==0x1a801210) keep=(op>>5)&31;
+                else if(op==(0x2a0003e0|(d<<16)|d)) keep=d;
+                else continue;
+                if(keep!=d) continue;
+                if(count==4) return kp_unsupported("Too many vm_map W^X checks");
+                sites[count]=q;kinds[count++]=200;
+            }
+        }
+    }
+    if(!count) return kp_unsupported("No validated vm_map_protect W^X check");
+    for(size_t i=0;i<count;i++) {
+        size_t site=sites[i];uint32_t w=kd_word(c,site);
+        if(kinds[i]==100) { if(kd_add_word(c,site,dj_tb_decided(w),"vm_map W^X check")) return -1;continue; }
+        if(kinds[i]==200) {
+            unsigned d=w&31;
+            if(kd_add_word(c,site,0x2a0003e0|(d<<16)|d,"vm_map W^X execute strip") || dj_vm_map_protect_exec(c,site+4)) return -1;
+            continue;
+        }
+        if(kd_add_word(c,site,dj_bal(w),"vm_map W^X check") || dj_vm_map_protect_exec(c,kd_branch(c,site))) return -1;
+    }
+    return 0;
+}
+
+/* vm_fault_enter: `if (cs_bypass) { cs_violation = FALSE; ... }` is guarded by
+ * a TBZ/CBZ that skips the bypass block; never taking it bypasses validation. */
+static uint32_t dj_never(uint32_t w) {
+    if((w&0x7e000000)==0x36000000) return (w|0x01000000)|31;
+    return (w&0x80ffffe0)|0x3500001f;
+}
+static int dj_never_taken(uint32_t w) { return ((w&0x7f000000)==0x37000000 || (w&0x7f000000)==0x35000000) && (w&31)==31; }
+static int dj_vm_fault_cs(struct kd_ctx *c) {
+    size_t site=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        size_t lo=r->off,hi=r->off+r->size;
+        for(size_t p=(lo+0x200+3)&~(size_t)3;p+0x60<=hi;p+=4) {
+            uint32_t w=kd_word(c,p),n=kd_word(c,p+4),m=kd_word(c,p+8);
+            size_t hit=KD_NONE;
+            /* iOS 12-13: tbnz #0x13; [cbz]; tbnz #0x12 then tb[n]z #2; the guard precedes the prior `b`.
+             * Runs of single-bit tests (flag decoders) are not vm_fault_enter. */
+            uint32_t before=kd_word(c,p-4);
+            int run=(before&0x7f000000)==0x37000000 && (((before>>19)&31)|((before>>26)&32))==0x14;
+            if(c->xnu>=4903 && !run && (w&0xfff80000)==0x37980000 &&
+               ((n&0xfff80000)==0x37900000 || ((n&0xff000000)==0x34000000 && (m&0xfff80000)==0x37900000))) {
+                int two=0;
+                for(size_t q=p;q<p+0x60;q+=4) two|=(kd_word(c,q)&0xfef80000)==0x36100000;
+                if(!two) continue;
+                size_t b=KD_NONE;
+                for(size_t q=p-4;q>=p-0x200;q-=4) if((kd_word(c,q)&0xff000000)==0x14000000) { b=q;break; }
+                if(b==KD_NONE) continue;
+                for(unsigned k=2;k<20;k++) {
+                    size_t t=b+4-4*k;uint32_t g=kd_word(c,t);
+                    if(kd_branch(c,t)!=b+4) continue;
+                    if(((g&0xff000000)==0x34000000 || (g&0x7f000000)==0x36000000 || dj_never_taken(g))) { hit=t;break; }
+                }
+            }
+            /* iOS 14+: `tbz w16+,#2` lands just before `tbz wN,#3; [mov xD,xS;] mov wM,#0`. */
+            if(hit==KD_NONE && c->xnu>=4903 && ((w&0xfff80000)==0x36180000 || (dj_never_taken(w) && ((w>>19)&31)==3)) &&
+               ((n&0xffffffe0)==0x52800000 || ((n&0xfffffe10)==0xaa170210 && (m&0xffffffe0)==0x52800000))) {
+                for(size_t q=p-4;q>=p-0x80;q-=4) {
+                    uint32_t t=kd_word(c,q);
+                    if((t&0xfff80010)!=0x36100010) continue;
+                    size_t to=kd_branch(c,q);
+                    if(to!=KD_NONE && to<=p && p-to<=8) { hit=p;break; }
+                }
+            }
+            if(hit==KD_NONE) continue;
+            if(site!=KD_NONE && site!=hit) return kp_unsupported("Ambiguous vm_fault_enter cs_bypass guard");
+            site=hit;
+        }
+    }
+    if(site==KD_NONE) return kp_unsupported("No validated vm_fault_enter cs_bypass guard");
+    uint32_t w=kd_word(c,site);
+    return kd_add_word(c,site,dj_never_taken(w)?w:dj_never(w),"vm_fault_enter cs_bypass guard");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -463,6 +613,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_CONVERT_PORT_TO_MAP:return dj_convert_port_to_map(c);
     case KP_ROOTFS_REMOUNT:return dj_rootfs_remount(c);
     case KP_SANDBOX:return dj_sandbox(c);
+    case KP_VM_FAULT_CS:return dj_vm_fault_cs(c);
     default:return kp_unsupported("This jailbreak patch has no ARM64 finder");
     }
 }

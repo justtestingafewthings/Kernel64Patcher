@@ -17,21 +17,77 @@ static size_t dp_symbol(const struct kd_ctx *c,const char *name) {
     return found;
 }
 
+static const uint32_t dp_debugger_body[]={0xb4000040,0xb900001f,0x52800020,0xd65f03c0};
+/* `cbz x0,L; ...; *flags = debug_enabled ? debug_boot_arg : 0; L: [nop|adrp|add]*
+ * ldr w0,debug_enabled; ret`. The flags store at s is `str wzr,[x0]` (iOS 7-10)
+ * or `csel wN,wzr,wM,eq; str wN,[x0]` (iOS 11+). Returns the entry or KD_NONE. */
+static size_t dp_debugger_shape(const struct kd_ctx *c,size_t s,size_t lo) {
+    uint32_t st=kd_word(c,s);
+    if((st&0xffffffe0)!=0xb9000000) return KD_NONE;
+    if(st!=0xb900001f && (kd_word(c,s-4)&0xffe0ffe0)!=(0x1a8003e0) ) return KD_NONE;
+    if(st!=0xb900001f && (kd_word(c,s-4)&31)!=(st&31)) return KD_NONE;
+    size_t q=s+4,label=s+4;
+    unsigned base=32;
+    for(int i=0;i<3;i++) {
+        uint32_t w=kd_word(c,q);
+        if(w==0xd503201f || (w&0x9f000000)==0x90000000 || (w&0xffc00000)==0x91000000) { q+=4;continue; }
+        break;
+    }
+    uint32_t ld=kd_word(c,q);
+    if((ld&0xff00001f)==0x18000000) base=31;
+    else if((ld&0xffc0001f)==0xb9400000) base=(ld>>5)&31;
+    else return KD_NONE;
+    if(kd_word(c,q+4)!=0xd65f03c0) return KD_NONE;
+    for(size_t p=s-4;p>=lo && p+0x30>=s;p-=4) {
+        if(kd_word(c,p)!=(0xb4000000|((uint32_t)((label-p)>>2)<<5))) continue;
+        uint32_t prev=kd_word(c,p-4);
+        if(base!=31 && (prev&0x9f00001f)==(0x90000000|base)) {
+            int remade=0;
+            for(size_t x=p;x<q;x+=4) remade|=(kd_word(c,x)&0x9f00001f)==(0x90000000|base);
+            if(!remade) p-=4;
+        }
+        return p;
+    }
+    return KD_NONE;
+}
+static size_t dp_debugger_stripped(const struct kd_ctx *c) {
+    size_t found=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t q=(r->off+0x40)&~(size_t)3;q+16<=r->off+r->size;q+=4) {
+            size_t p=KD_NONE;
+            if(kd_word(c,q)==dp_debugger_body[0] && kd_word(c,q+4)==dp_debugger_body[1] &&
+               kd_word(c,q+8)==dp_debugger_body[2] && kd_word(c,q+12)==dp_debugger_body[3]) p=q;
+            else p=dp_debugger_shape(c,q,r->off);
+            if(p==KD_NONE) continue;
+            if(found!=KD_NONE && found!=p) return KD_NONE-1;
+            found=p;
+        }
+    }
+    return found;
+}
 /* Replace the body with: if (flags) *flags = 0; return 1; */
 static int dp_debugger(struct kd_ctx *c) {
-    static const uint32_t body[]={0xb4000040,0xb900001f,0x52800020,0xd65f03c0};
+    const uint32_t *body=dp_debugger_body;
     size_t p=dp_symbol(c,"_PE_i_can_has_debugger");
     if(p==KD_NONE) {
-        if(kd_string(c,"_PE_i_can_has_debugger")==KD_NONE) {
-            kp_absent("This kernel has no PE_i_can_has_debugger gate");return 0;
+        p=dp_debugger_stripped(c);
+        if(p==KD_NONE-1) return kp_unsupported("Ambiguous PE_i_can_has_debugger shape");
+        if(p==KD_NONE) {
+            if(kd_string(c,"_PE_i_can_has_debugger")==KD_NONE) {
+                kp_absent("This kernel has no PE_i_can_has_debugger gate");return 0;
+            }
+            return kp_unsupported("No validated PE_i_can_has_debugger");
         }
-        return kp_unsupported("PE_i_can_has_debugger has no unique symbol; stripped fallback is unavailable");
     }
     size_t end;
-    if(!kd_exec_bounds(c,p,NULL,&end) || end-p<sizeof(body)) return -1;
+    if(!kd_exec_bounds(c,p,NULL,&end) || end-p<sizeof(dp_debugger_body)) return -1;
     int patched=1;
     for(unsigned i=0;i<4;i++) patched&=kd_word(c,p+i*4)==body[i];
-    if(!patched) {
+    int shaped=0;
+    for(size_t q=p+4;q<p+0x30 && !shaped;q+=4) shaped=dp_debugger_shape(c,q,p)==p;
+    if(!patched && !shaped) {
         int clear=0;size_t ret=KD_NONE;
         if((kd_word(c,p)&0xff00001f)!=0xb4000000) return kp_unsupported("PE_i_can_has_debugger does not start with its flags-pointer check");
         for(size_t q=p+4;q<p+0x40 && q+4<=end;q+=4) {

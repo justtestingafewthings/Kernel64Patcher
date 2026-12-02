@@ -506,6 +506,34 @@ static int nor_verified_nand_commit_712(const struct wk_image *im) {
            read_le32(im->b+table+0x378)==(wk_va(im,s)|1u) &&
            read_le32(im->b+table+0x380)==(wk_va(im,l)|1u);
 }
+/* iOS 8 keeps the 2423 slots; its LLB stage is 3248's with a reordered prologue. */
+static int nor_verified_nand_commit_2784(const struct wk_image *im) {
+    struct wk_module nand;
+    static const unsigned char commit[]={
+        0xb0,0xb5,0x04,0x46,0x02,0xaf,0x20,0x68,
+        0xd0,0xf8,0x44,0x13,0x20,0x46,0x88,0x47};
+    static const unsigned char flush[]={
+        0xf0,0xb5,0x03,0xaf,0x2d,0xe9,0x00,0x0d,
+        0x82,0xb0,0x04,0x46,0x20,0x6e};
+    static const unsigned char stage[]={
+        0xf0,0xb5,0x03,0xaf,0x4d,0xf8,0x04,0x8d,
+        0x04,0x46,0x90,0x46,0x20,0x68,0x0e,0x46};
+    static const unsigned char llb_stage[]={
+        0x90,0xb5,0x04,0x46,0x01,0xaf,0xe0,0x6d,
+        0x78,0xb9,0x08,0x46,0x11,0x46};
+    if((im->xnu!=2783 && im->xnu!=2784) || nor_class_module(im,&nand,"AppleNANDFirmware")) return 0;
+    size_t c=nor_code_pattern(im,nand.text,commit,sizeof commit);
+    size_t f=nor_code_pattern(im,nand.text,flush,sizeof flush);
+    size_t s=nor_code_pattern(im,nand.text,stage,sizeof stage);
+    size_t l=nor_code_pattern(im,nand.text,llb_stage,sizeof llb_stage);
+    if(c==SIZE_MAX || f==SIZE_MAX || s==SIZE_MAX || l==SIZE_MAX) return 0;
+    size_t slot=nor_vtable_slot(im,nand,wk_va(im,c)|1u);
+    if(slot==SIZE_MAX || slot<0x384) return 0;
+    size_t table=slot-0x384;
+    return read_le32(im->b+table+0x344)==(wk_va(im,f)|1u) &&
+           read_le32(im->b+table+0x378)==(wk_va(im,s)|1u) &&
+           read_le32(im->b+table+0x380)==(wk_va(im,l)|1u);
+}
 /* XNU 3248 keeps the firmware transaction slots, but changes the stored
  * LLB staging method. Verify each method before exposing selector 7. */
 static int nor_verified_nand_commit_935(const struct wk_image *im) {
@@ -651,6 +679,7 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
     size_t write_fn=SIZE_MAX;
     int commit_bridge=nor_verified_nand_commit_613(im) ||
                       nor_verified_nand_commit_712(im) ||
+                      nor_verified_nand_commit_2784(im) ||
                       nor_verified_nand_commit_935(im) ||
                       nor_verified_nand_commit_1033(im);
     if(commit_bridge || (im->xnu==3248 && nor_verified_nand_stage(im))) {

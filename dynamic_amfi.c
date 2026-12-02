@@ -524,7 +524,9 @@ static int ka_sha1(struct kd_ctx *ctx, const struct ka_scope *scope, int modern)
          * reach the same successor before bypassing the restriction. */
         size_t guard = KD_NONE, successor = KD_NONE;
         for (size_t p = scope->code; p + 36 <= scope->code_end; p += 4) {
-            if ((kd_word(ctx, p) & 0xfff8001f) != 0x36d00002 ||
+            /* A previous run turned the TBZ into `b` to the same successor. */
+            uint32_t g = kd_word(ctx, p);
+            if (((g & 0xfff8001f) != 0x36d00002 && g != 0x14000009) ||
                 (kd_word(ctx, p + 4) & 0xffe0ffff) != 0xaa0003e0 ||
                 (kd_word(ctx, p + 8) & 0xfc000000) != 0x94000000 ||
                 kd_word(ctx, p + 12) != 0x7100041f ||

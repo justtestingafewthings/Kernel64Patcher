@@ -269,10 +269,55 @@ static int wj_task_conversion(struct wk_image *im) {
     return 0;
 }
 
+/* First instruction of the straight-line block containing `ref`. */
+static size_t wj_block(const struct wk_image *im,size_t ref) {
+    struct wk_range code=wk_code(im,ref);
+    size_t fn=wk_function(im,ref),block=SIZE_MAX;
+    if(!code.end || fn==SIZE_MAX) return SIZE_MAX;
+    for(size_t p=fn;p<=ref && p+2<=code.end;p+=wk_width(im,p)) {
+        int kind;uint16_t a=wk_u16(im,p);
+        if(block==SIZE_MAX) block=p;
+        (void)wk_branch(im,p,&kind);
+        if(kind || (a&0xff00)==0xbd00 || a==0x4770 || (a&0xff00)==0xde00) block=SIZE_MAX;
+    }
+    return block;
+}
+/* convert_port_to_map_with_flavor: `cmp map->pmap,&kernel_pmap; beq panic`. */
+static int wj_convert_port_to_map(struct wk_image *im) {
+    size_t s=wk_string(im,"userspace has control access to a",1),ref;
+    if(s==SIZE_MAX) {
+        if(!memmem(im->b,im->len,"userspace has control access to a",33)) { kp_absent("This kernel predates the kernel-map conversion panic");return 0; }
+        return kp_unsupported("Ambiguous kernel-map conversion diagnostic");
+    }
+    if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) return kp_unsupported("No unique reference to the kernel-map conversion diagnostic");
+    size_t block=wj_block(im,ref),fn=wk_function(im,ref);
+    struct wk_range code=wk_code(im,ref);
+    if(block==SIZE_MAX || fn==SIZE_MAX) return kp_unsupported("No validated kernel-map conversion panic block");
+    const unsigned char nop[2]={0x00,0xbf},nopw[4]={0xaf,0xf3,0x00,0x80};
+    size_t edges=0,prev=SIZE_MAX;
+    for(size_t p=fn;p<block && p+4<=code.end;prev=p,p+=wk_width(im,p)) {
+        int kind;size_t to=wk_branch(im,p,&kind);unsigned n,m;
+        uint16_t a=wk_u16(im,p);
+        /* `cmp pmap,kernel_pmap` (or the control-flavor `cmp rF,#0`) then `beq panic`. */
+        int compare=prev!=SIZE_MAX && (wj_cmp_regs(wk_u16(im,prev),&n,&m) || (wk_u16(im,prev)&0xf800)==0x2800);
+        if(kind==1 && to==block) {
+            unsigned cond=wk_width(im,p)==2?(a>>8)&15:(a>>6)&15;
+            if(cond!=0 || !compare) return kp_unsupported("Kernel-map conversion guard is not cmp + beq");
+            if(wk_add(im,"convert_port_to_map kernel_pmap check",p,wk_width(im,p)==2?nop:nopw,wk_width(im,p))) return -1;
+            edges++;
+        } else if(compare && block-p<0x100 && (a==0xbf00 || (a==0xf3af && wk_u16(im,p+2)==0x8000)) && !edges) {
+            if(wk_add(im,"convert_port_to_map kernel_pmap check",p,im->b+p,wk_width(im,p))) return -1;
+            edges++;
+        }
+    }
+    return edges?0:kp_unsupported("No validated kernel-map conversion guard");
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
     case KP_TASK_CONVERSION:return wj_task_conversion(im);
+    case KP_CONVERT_PORT_TO_MAP:return wj_convert_port_to_map(im);
     default:return kp_unsupported("This jailbreak patch has no ARM32 finder");
     }
 }

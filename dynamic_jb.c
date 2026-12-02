@@ -262,10 +262,66 @@ static int dj_task_conversion(struct kd_ctx *c) {
     return 0;
 }
 
+static int dj_conditional(uint32_t w) {
+    return (w&0xff000010)==0x54000000 || (w&0x7e000000)==0x34000000 || (w&0x7e000000)==0x36000000;
+}
+/* convert_port_to_map_with_flavor panics with "userspace has control access to a
+ * kernel map" when the map's pmap is kernel_pmap. Its `cmp pmap,kernel_pmap`
+ * feeds `b.eq panic` or `b.ne past-panic`; `cmn xzr,#1` forces not-equal. */
+static int dj_convert_port_to_map(struct kd_ctx *c) {
+    size_t strings[4],refs[8],guards=0;
+    size_t ns=da_strings(c,"userspace has control access to a",strings,4);
+    if(ns==KD_NONE) return kp_unsupported("Ambiguous kernel-map conversion diagnostic");
+    if(!ns) { kp_absent("This kernel predates the kernel-map conversion panic");return 0; }
+    for(size_t s=0;s<ns;s++) {
+        size_t nr=da_refs(c,strings[s],refs,8);
+        if(nr==KD_NONE || !nr) return kp_unsupported("No reference to the kernel-map conversion diagnostic");
+        for(size_t i=0;i<nr;i++) {
+            size_t start,end,block=refs[i];
+            if(!kd_exec_bounds(c,block,&start,&end)) return -1;
+            while(block>start+4 && refs[i]-block<96) {
+                uint32_t w=kd_word(c,block-4);
+                if(da_bl(w) || da_b(w) || da_ret(w) || dj_conditional(w) || (w&0xffe0001f)==0xd4200000) break;
+                block-=4;
+            }
+            size_t edges[4],nedges=0;
+            uint32_t before=kd_word(c,block-4);
+            if((before&0xff00001f)==0x54000001 && kd_branch(c,block-4)>block) edges[nedges++]=block-4;
+            size_t lo=block>start+0x4000?block-0x4000:start,hi=block+0x4000<end?block+0x4000:end;
+            for(size_t q=lo;q<hi;q+=4) {
+                uint32_t w=kd_word(c,q);
+                if(!dj_conditional(w) || kd_branch(c,q)!=block) continue;
+                if(nedges==4) return kp_unsupported("Too many kernel-map conversion guards");
+                edges[nedges++]=q;
+            }
+            if(!nedges) return kp_unsupported("No validated kernel-map conversion guard");
+            for(size_t e=0;e<nedges;e++) {
+                size_t guard=edges[e];uint32_t w=kd_word(c,guard);
+                if((w&0x7e000000)==0x34000000) {
+                    /* CBZ/CBNZ into the panic: CBNZ ZR never branches. */
+                    if(kd_add_word(c,guard,(w&0x80ffffe0)|0x3500001f,"convert_port_to_map kernel map edge")) return -1;
+                    continue;
+                }
+                unsigned a,b;uint32_t flags=kd_word(c,guard-4);
+                if((w&0xff00001e)!=0x54000000) return kp_unsupported("Kernel-map conversion guard is not an equality branch");
+                if(flags!=0xb10007ff && !dj_cmp_regs(flags,&a,&b)) return kp_unsupported("Kernel-map conversion guard does not follow a register compare");
+                if(kd_add_word(c,guard-4,0xb10007ff,"convert_port_to_map kernel_pmap check")) return -1;
+                size_t ok=(w&1)?kd_branch(c,guard):guard+4;
+                uint32_t w0=kd_word(c,ok),w1=kd_word(c,ok+4),w2=kd_word(c,ok+8);
+                if((w0&0xfffffe1f)==0x52800000 && (w1&0xffffe0ff)==0x52800001 && (da_bl(w2) || w2==0xd503201f))
+                    if(kd_add_word(c,ok+8,0xd503201f,"convert_port_to_map zone_require")) return -1;
+            }
+            guards++;
+        }
+    }
+    return guards?0:kp_unsupported("No validated kernel-map conversion guard");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
     case KP_TASK_CONVERSION:return dj_task_conversion(c);
+    case KP_CONVERT_PORT_TO_MAP:return dj_convert_port_to_map(c);
     default:return kp_unsupported("This jailbreak patch has no ARM64 finder");
     }
 }

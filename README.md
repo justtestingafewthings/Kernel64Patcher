@@ -36,6 +36,7 @@ Flags can be combined:
 - `--iomfb-ap-bics`: Use AP burn-in compensation so the display works without sepOS (iOS 14+, A11+).
 - `--tfp0`: Allow `task_for_pid(0)` to return the kernel task. The trap is located through `mach_trap_table`.
 - `--task-conversion-eval`: Let any caller convert the kernel task port. This patches every inlined `task_conversion_eval` (iOS 10.3+, watchOS 3.2+).
+- `--convert-port-to-map`: Stop the "userspace has control access to a kernel map" panic, so a kernel task port can resolve the kernel map (iOS 14+, watchOS 7+).
 - `--nand-preserve`: Reject automatic NAND epoch/signature migration and formatting when booting SSH ramdisks. On A5/A6 PPN NAND, the kernel ignores the `nand-enable-reformat` boot-arg.
 - `--dry-run`: Report changes without writing a kernel.
 - `--report <path>`: Write a JSON report with patch status, file offsets, virtual addresses and original/replacement bytes.

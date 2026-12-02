@@ -148,9 +148,131 @@ static int wj_tfp0(struct wk_image *im) {
     return thumb?wj_tfp0_thumb(im,fn):wj_tfp0_arm(im,fn);
 }
 
+/* Second component of "root:xnu-MAJOR.MINOR". */
+static unsigned jb_xnu_minor(const unsigned char *b,size_t len) {
+    const unsigned char *v=memmem(b,len,"root:xnu-",9);size_t prefix=9;
+    if(!v) { v=memmem(b,len,"root:xnu_development-",21);prefix=21; }
+    if(!v) return 0;
+    size_t p=(size_t)(v-b)+prefix;unsigned minor=0;
+    while(p<len && b[p]>='0' && b[p]<='9') p++;
+    if(p>=len || b[p++]!='.') return 0;
+    while(p<len && b[p]>='0' && b[p]<='9' && minor<100000) minor=minor*10+b[p++]-'0';
+    return minor;
+}
+/* task_conversion_eval arrived in iOS 10.3 / watchOS 3.2 (xnu-3789.50). */
+static int jb_before_task_conversion(unsigned xnu,const unsigned char *b,size_t len) {
+    return xnu<3789 || (xnu==3789 && jb_xnu_minor(b,len)<50);
+}
+
+/* Thumb task_conversion_eval precedes the inline TF_PLATFORM test
+ * (`tst.w rX,#0x400` or `lsls rX,rX,#21`, twice) with comparisons of the
+ * kernel_task global. Its first one is against the caller and branches to
+ * success on equality (`beq`, or `it ne; cmpne` + `bne`). */
+struct wj_tce { size_t site; uint32_t global; unsigned caller; };
+struct wj_cmp { size_t pos; unsigned n,m; uint32_t gn,gm; };
+static int wj_cmp_regs(uint16_t a,unsigned *n,unsigned *m) {
+    if((a&0xffc0)==0x4280) { *n=a&7;*m=(a>>3)&7;return 1; }
+    if((a&0xff00)==0x4500) { *n=(a&7)|((a>>4)&8);*m=(a>>3)&15;return 1; }
+    return 0;
+}
+static int wj_platform_test(const struct wk_image *im,size_t p) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    return ((a&0xfff0)==0xf410 && b==0x6f80) || ((a&0xffc0)==0x0540 && (a&7)==((a>>3)&7));
+}
+static int wj_equal_branch(const struct wk_image *im,size_t p) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    return a==0xbf18 || (a&0xff00)==0xd000 || ((a&0xfbc0)==0xf000 && (b&0xd000)==0x8000);
+}
+static size_t wj_tce_scan(const struct wk_image *im,struct wj_tce *out,size_t cap) {
+    size_t count=0;
+    for(size_t mi=0;mi<im->nmodules;mi++) {
+        struct wk_range code=im->modules[mi].text;
+        uint32_t value[16]={0},global[16]={0};unsigned valid=0;
+        struct wj_cmp ring[32];size_t nring=0,prologue=code.start,last_anchor=0;
+        for(size_t p=code.start;p+8<=code.end;p+=wk_width(im,p)) {
+            uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);unsigned rd,n,m;uint32_t v;int high,kind;
+            if((a&0xff00)==0xb500) { valid=0;memset(global,0,sizeof(global));nring=0;prologue=p; }
+            if(wj_platform_test(im,p) && p-last_anchor>16) {
+                int pair=0;
+                for(size_t z=p+wk_width(im,p);z<p+16 && z+4<=code.end;z+=wk_width(im,z)) pair|=wj_platform_test(im,z);
+                if(pair) {
+                    last_anchor=p;
+                    for(size_t i=0;i<nring;i++) {
+                        const struct wj_cmp *e=&ring[i];
+                        if(e->pos<prologue || p-e->pos>0x100) continue;
+                        unsigned caller=16;uint32_t g=0;
+                        if(e->n==e->m) caller=e->n;
+                        else if(!e->gn!=!e->gm) { caller=e->gn?e->m:e->n;g=e->gn?e->gn:e->gm; }
+                        if(caller==16) continue;
+                        int dup=0;
+                        for(size_t j=0;j<count;j++) dup|=out[j].site==e->pos;
+                        if(!dup && count<cap) out[count++]=(struct wj_tce){e->pos,g,caller};
+                        break;
+                    }
+                }
+            }
+            if(wj_cmp_regs(a,&n,&m) && wj_equal_branch(im,p+2)) {
+                if(nring==32) { memmove(ring,ring+1,31*sizeof(*ring));nring--; }
+                ring[nring++]=(struct wj_cmp){p,n,m,global[n],global[m]};
+            }
+            (void)wk_branch(im,p,&kind);
+            if(wk_mov(a,b,&rd,&v,&high)) {
+                value[rd]=high?((valid>>rd&1)?(value[rd]&0xffff):0)|(v<<16):v;valid|=1u<<rd;global[rd]=0;
+            } else if((a&0xff78)==0x4478) {
+                rd=(a&7)|((a>>4)&8);
+                if(valid>>rd&1) value[rd]+=wk_va(im,p)+4;
+                global[rd]=0;
+            } else if((a&0xf800)==0x4800) {
+                rd=(a>>8)&7;size_t q=wk_off(im,((wk_va(im,p)+4)&~3u)+(a&255)*4);
+                valid&=~(1u<<rd);
+                if(q!=SIZE_MAX && im->len-q>=4) { value[rd]=read_le32(im->b+q);valid|=1u<<rd; }
+                global[rd]=0;
+            } else if((a&0xffc0)==0x6800 && (valid>>((a>>3)&7)&1)) {
+                rd=a&7;global[rd]=value[(a>>3)&7];valid&=~(1u<<rd);
+            } else if((a&0xfff0)==0xf8d0 && (b&0xfff)==0 && (valid>>(a&15)&1)) {
+                rd=b>>12;global[rd]=value[a&15];valid&=~(1u<<rd);
+            } else if((a&0xff00)==0x4600) {
+                rd=(a&7)|((a>>4)&8);unsigned rm=(a>>3)&15;
+                global[rd]=global[rm];value[rd]=value[rm];valid=(valid&~(1u<<rd))|((valid>>rm&1)<<rd);
+            } else if(kind==3) {
+                valid&=~0x100fu;for(unsigned r=0;r<4;r++) global[r]=0;
+                global[12]=0;
+            } else if((a&0xfff0)==0xf8d0 || (a&0xfff0)==0xf850 || (a&0xffe0)==0xf8c0) {
+                if(a&0x10) { rd=b>>12;valid&=~(1u<<rd);global[rd]=0; }
+            } else if((a&0xe000)==0x0000 || (a&0xf000)==0x6000 || (a&0xf800)==0x9800 || (a&0xf800)==0x2000 || (a&0xf800)==0x3000) {
+                /* Low-register ALU, immediate and load forms write a low register. */
+                rd=(a&0xf800)==0x2000 || (a&0xf800)==0x3000 || (a&0xf800)==0x9800 ? (a>>8)&7 : a&7;
+                if((a&0xf800)!=0x6000 && (a&0xf800)!=0x7000 && (a&0xf800)!=0x8000) { valid&=~(1u<<rd);global[rd]=0; }
+            }
+        }
+    }
+    return count;
+}
+static int wj_task_conversion(struct wk_image *im) {
+    struct wj_tce sites[256];
+    size_t count=wj_tce_scan(im,sites,256);
+    uint32_t global=0;
+    for(size_t i=0;i<count;i++) if(sites[i].global) {
+        if(global && global!=sites[i].global) return kp_unsupported("task_conversion_eval comparisons use different kernel_task globals");
+        global=sites[i].global;
+    }
+    if(!count) {
+        if(jb_before_task_conversion(im->xnu,im->b,im->len)) { kp_absent("This XNU generation predates task_conversion_eval");return 0; }
+        return kp_unsupported("No validated task_conversion_eval kernel_task comparison");
+    }
+    for(size_t i=0;i<count;i++) {
+        unsigned r=sites[i].caller;
+        uint16_t h=(uint16_t)(r<8?0x4280|(r<<3)|r:0x4500|((r>>3)<<7)|(r<<3)|(r&7));
+        unsigned char bytes[2]={(unsigned char)h,(unsigned char)(h>>8)};
+        if(wk_add(im,"task_conversion_eval caller == kernel_task",sites[i].site,bytes,2)) return -1;
+    }
+    return 0;
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
+    case KP_TASK_CONVERSION:return wj_task_conversion(im);
     default:return kp_unsupported("This jailbreak patch has no ARM32 finder");
     }
 }

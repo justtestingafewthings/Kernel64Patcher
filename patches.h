@@ -11,7 +11,7 @@ enum kp_id {
     KP_APFS_MOUNT_AUTH, KP_APFS_REMOUNT, KP_FAIRPLAY_VALIDATION,
     KP_VM_MAP_PROTECTION, KP_AMFI_VNODE_VALIDATION, KP_LEGACY_CS_VALIDATION,
     KP_NAND_PRESERVE, KP_STORAGE_KEYS, KP_NOR_READ_BRIDGE, KP_NVRAM_KERNEL_ONLY, KP_DEBUGGER,
-    KP_AMFI_GET_OUT_OF_MY_WAY, KP_IOMFB_AP_BICS, KP_TFP0, KP_COUNT
+    KP_AMFI_GET_OUT_OF_MY_WAY, KP_IOMFB_AP_BICS, KP_TFP0, KP_TASK_CONVERSION, KP_COUNT
 };
 struct kp_descriptor { const char *id, *description; };
 static const struct kp_descriptor kp_catalog[KP_COUNT] = {
@@ -40,7 +40,8 @@ static const struct kp_descriptor kp_catalog[KP_COUNT] = {
     {"debugger", "Make PE_i_can_has_debugger() report an allowed debugger"},
     {"amfi-get-out-of-my-way", "Force AMFI's amfi_get_out_of_my_way boot-arg flag on"},
     {"iomfb-ap-bics", "AP IOMFB burn-in compensation without sepOS"},
-    {"tfp0", "Allow task_for_pid(0) to return the kernel task"}
+    {"tfp0", "Allow task_for_pid(0) to return the kernel task"},
+    {"task-conversion-eval", "Let any caller convert the kernel task port"}
 };
 enum kp_status { KP_PENDING, KP_PLANNED, KP_ALREADY, KP_ABSENT, KP_UNSUPPORTED, KP_FAILED };
 struct kp_result { enum kp_status status; const char *reason; size_t matches, changes; };

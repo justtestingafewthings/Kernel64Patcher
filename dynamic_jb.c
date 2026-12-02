@@ -85,9 +85,187 @@ static int dj_tfp0(struct kd_ctx *c) {
     return kp_unsupported("task_for_pid has no validated pid 0 rejection");
 }
 
+static int dj_cmp_regs(uint32_t w,unsigned *n,unsigned *m) {
+    if((w&0xffe0fc1f)!=0xeb00001f) return 0;
+    *n=(w>>5)&31;*m=(w>>16)&31;return 1;
+}
+/* `adrp xK; ldr xK,[xK,#imm]` or `ldr xK,literal`: returns the global's VA,
+ * which may be zero-fill without a file offset. */
+static uint64_t dj_global_load(const struct kd_ctx *c,size_t q,unsigned *reg) {
+    uint32_t w=kd_word(c,q),n=kd_word(c,q+4);
+    uint64_t pc=kd_va(c,q);
+    if(pc==UINT64_MAX) return UINT64_MAX;
+    if((w&0x9f000000)==0x90000000 && (n&0xffc00000)==0xf9400000 &&
+       ((n>>5)&31)==(w&31) && (n&31)==(w&31)) {
+        int64_t imm=kd_signed(((uint64_t)(w>>5)&0x7ffff)<<2|((w>>29)&3),21);
+        *reg=w&31;
+        return (pc&~UINT64_C(4095))+(uint64_t)imm*4096+((n>>10)&0xfff)*8;
+    }
+    if((w&0xff000000)==0x58000000) {
+        *reg=w&31;
+        return pc+(uint64_t)kd_signed((w>>5)&0x7ffff,19)*4;
+    }
+    return UINT64_MAX;
+}
+/* Conservative: loads, data-processing results and calls that may overwrite xK. */
+static int dj_writes(uint32_t w,unsigned k) {
+    if(da_bl(w) || (w&0xfffffc1f)==0xd63f0000 || (w&0xfffff800)==0xd73f0800) return k<=18;
+    if((w&0x0a000000)==0x08000000 && (w&0x00400000)) return (w&31)==k || (((w>>10)&31)==k && (w&0x3a000000)==0x28000000);
+    if((w&0x1c000000)==0x10000000 || (w&0x0e000000)==0x0a000000) return (w&31)==k && !dj_cmp_regs(w,&(unsigned){0},&(unsigned){0});
+    return 0;
+}
+/* Compare of xK with xR (or a `mov` copy of it) on some forward path. */
+static int dj_compares_from(const struct kd_ctx *c,size_t from,size_t to,unsigned k,uint32_t alias,unsigned depth) {
+    for(size_t q=from;q<to;q+=4) {
+        uint32_t w=kd_word(c,q);unsigned n,m;
+        if(dj_writes(w,k) || da_ret(w)) return 0;
+        if((w&0xffe0ffe0)==0xaa0003e0 && (alias>>((w>>16)&31)&1)) { alias|=1u<<(w&31);continue; }
+        if(dj_cmp_regs(w,&n,&m) || (w&0xffe00c10)==0xfa400000) {
+            n=(w>>5)&31;m=(w>>16)&31;
+            if((n==k && (alias>>m&1)) || ((alias>>n&1) && m==k)) return 1;
+        }
+        size_t t=kd_branch(c,q);
+        if(t==KD_NONE || da_bl(w)) continue;
+        if(t>q && t<to && depth<3 && dj_compares_from(c,t,to,k,alias,depth+1)) return 1;
+        if(da_b(w)) return 0;
+    }
+    return 0;
+}
+static int dj_compares(const struct kd_ctx *c,size_t from,size_t to,unsigned k,unsigned r) {
+    return dj_compares_from(c,from,to,k,1u<<r,0);
+}
+/* A TF_PLATFORM accessor returns `ubfx w0,w8,#10|#7,#1` before its first return. */
+static int dj_platform_helper(const struct kd_ctx *c,size_t p) {
+    if(p==KD_NONE || !kd_executable(c,p)) return 0;
+    for(size_t q=p;q<p+48*4 && kd_executable(c,q);q+=4) {
+        uint32_t w=kd_word(c,q);
+        if(w==0x530a2900 || w==0x53071d00) return 1;
+        if(da_ret(w)) return 0;
+    }
+    return 0;
+}
+/* Inline `tbz wA,#10` + `tbnz wB,#10`, or two calls to one TF_PLATFORM accessor. */
+static int dj_platform_test(const struct kd_ctx *c,size_t p,size_t end) {
+    uint32_t w=kd_word(c,p);
+    if((w&0xfff80000)==0x36500000) {
+        for(size_t z=p+4;z<p+16 && z+4<=end;z+=4) if((kd_word(c,z)&0xfff80000)==0x37500000) return 1;
+        return 0;
+    }
+    if(!da_bl(w)) return 0;
+    size_t h=kd_branch(c,p);
+    if(!dj_platform_helper(c,h)) return 0;
+    for(size_t z=p+4;z<p+28 && z+4<=end;z+=4) if(da_bl(kd_word(c,z)) && kd_branch(c,z)==h) return 1;
+    return 0;
+}
+/* Registers compared with kernel_task (global `at`, loaded into xK) in [from,to). */
+static unsigned dj_kernel_peers(const struct kd_ctx *c,size_t from,size_t to,unsigned k,unsigned *peers) {
+    unsigned count=0;
+    for(size_t z=from;z<to;z+=4) {
+        uint32_t w=kd_word(c,z);unsigned n,m;
+        if(dj_writes(w,k)) break;
+        if(!dj_cmp_regs(w,&n,&m) && (w&0xffe00c10)!=0xfa400000) continue;
+        n=(w>>5)&31;m=(w>>16)&31;
+        unsigned o=n==k?m:m==k?n:32;
+        if(o>=31) continue;
+        if(count<2 && (!count || peers[0]!=o)) peers[count++]=o;
+    }
+    return count;
+}
+/* A `cmp caller,victim` (or the patched `cmp xzr,xzr`) followed by comparisons
+ * of the kernel_task global with two task registers. */
+static int dj_ccmp_ne(uint32_t w) { return (w&0xffe00c10)==0xfa400000 && ((w>>12)&15)==1; }
+/* iOS 15.7.1+: `ldr xK,kernel_task; cmp xC,xK; ccmp xC,xV,#n,ne; b.eq|ne`. */
+static int dj_task_pair(const struct kd_ctx *c,size_t q,size_t lo,uint64_t global,uint64_t *seen) {
+    unsigned a,b;uint32_t n=kd_word(c,q+4),br=kd_word(c,q+8);
+    if(!dj_cmp_regs(kd_word(c,q),&a,&b) || !dj_ccmp_ne(n) || (br&0xff00001e)!=0x54000000) return 0;
+    unsigned cn=(n>>5)&31,cm=(n>>16)&31;
+    for(size_t back=4;back<=32 && q>=lo+back;back+=4) {
+        size_t g=q-back;unsigned k;
+        uint64_t at=dj_global_load(c,g,&k);
+        if(at==UINT64_MAX || (global!=UINT64_MAX && at!=global)) continue;
+        size_t loaded=g+((kd_word(c,g)&0xff000000)==0x58000000?4:8);
+        if(loaded>q) continue;
+        int clobbered=0;
+        for(size_t z=loaded;z<q;z+=4) clobbered|=dj_writes(kd_word(c,z),k);
+        unsigned other=a==k?b:a;
+        int shape=(a==31 && b==31) || ((a==k)!=(b==k) && (cn==other || cm==other) && cn!=k && cm!=k);
+        if(!clobbered && shape) { *seen=at;return 1; }
+    }
+    return 0;
+}
+static int dj_task_triple(const struct kd_ctx *c,size_t q,size_t lo,size_t hi,uint64_t global,uint64_t *seen) {
+    unsigned a,b;
+    if(dj_task_pair(c,q,lo,global,seen)) return 1;
+    if(!dj_cmp_regs(kd_word(c,q),&a,&b) || (a==31)!=(b==31) || (a==b && a!=31)) return 0;
+    for(size_t g=lo;g+8<=hi;g+=4) {
+        unsigned k,peers[2];uint64_t at=dj_global_load(c,g,&k);
+        if(at==UINT64_MAX || k==a || k==b || (global!=UINT64_MAX && at!=global)) continue;
+        size_t loaded=g+((kd_word(c,g)&0xff000000)==0x58000000?4:8),from=loaded>q?loaded:q+4;
+        int clobbered=0;
+        for(size_t z=loaded;z<q;z+=4) clobbered|=dj_writes(kd_word(c,z),k);
+        if(clobbered) continue;
+        if(a==31) { if(dj_kernel_peers(c,from,hi,k,peers)<2) continue; }
+        else if(!dj_compares(c,from,hi,k,a) || !dj_compares(c,from,hi,k,b)) continue;
+        *seen=at;return 1;
+    }
+    return 0;
+}
+/* kernel_task from task_conversion_eval_internal's "pineapple" panic (iOS 16+)
+ * or from the compare chain before the TF_PLATFORM tbz/tbnz #10 test (iOS 10.3-15). */
+static uint64_t dj_kernel_task(const struct kd_ctx *c) {
+    uint64_t found=UINT64_MAX,at;size_t string,ref=KD_NONE;
+    if(da_strings(c,"Just like pineapple on pizza, this task/thread port",&string,1)==1 &&
+       da_refs(c,string,&ref,1)!=1) return UINT64_MAX;
+    if(ref!=KD_NONE) {
+        size_t fn=kd_function(c,ref);
+        if(fn==KD_NONE) return UINT64_MAX;
+        for(size_t q=fn;q<ref;q+=4)
+            if(dj_task_triple(c,q,q,q+64<ref?q+64:ref,UINT64_MAX,&at)) {
+                if(found!=UINT64_MAX && found!=at) return UINT64_MAX;
+                found=at;
+            }
+        return found;
+    }
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+3)&~(size_t)3;p+16<=r->off+r->size;p+=4) {
+            if(p<r->off+0xc0 || !dj_platform_test(c,p,r->off+r->size)) continue;
+            for(size_t q=p-0xc0;q<p;q+=4)
+                if(dj_task_triple(c,q,q>=r->off+64?q-64:r->off,p,UINT64_MAX,&at)) {
+                    if(found!=UINT64_MAX && found!=at) return UINT64_MAX;
+                    found=at;
+                }
+        }
+    }
+    return found;
+}
+/* task_conversion_eval: forcing `caller == victim` makes every caller allowed. */
+static int dj_task_conversion(struct kd_ctx *c) {
+    uint64_t global=dj_kernel_task(c),at;size_t sites[32],count=0;
+    if(global==UINT64_MAX) {
+        if(jb_before_task_conversion(c->xnu,c->buf,c->len)) { kp_absent("This XNU generation predates task_conversion_eval");return 0; }
+        return kp_unsupported("No unique kernel_task global in task_conversion_eval");
+    }
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        size_t end=r->off+r->size;
+        for(size_t q=(r->off+3)&~(size_t)3;q+4<=end;q+=4) {
+            if(!dj_task_triple(c,q,q>r->off+64?q-64:r->off,q+128<end?q+128:end,global,&at)) continue;
+            if(count==32) return kp_unsupported("Too many task_conversion_eval candidates");
+            sites[count++]=q;
+        }
+    }
+    if(!count) return kp_unsupported("No validated task_conversion_eval kernel_task comparison");
+    for(size_t i=0;i<count;i++) if(kd_add_word(c,sites[i],0xeb1f03ff,"task_conversion_eval caller == victim")) return -1;
+    return 0;
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
+    case KP_TASK_CONVERSION:return dj_task_conversion(c);
     default:return kp_unsupported("This jailbreak patch has no ARM64 finder");
     }
 }

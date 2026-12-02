@@ -317,11 +317,69 @@ static int dj_convert_port_to_map(struct kd_ctx *c) {
     return guards?0:kp_unsupported("No validated kernel-map conversion guard");
 }
 
+static int dj_tb(uint32_t w,unsigned bit,int nonzero) {
+    return (w&0x7f000000)==(nonzero?0x37000000u:0x36000000u) && (((w>>19)&31)|((w>>26)&32))==bit;
+}
+static int dj_eperm(uint32_t w) { return (w&0xffffffe0)==0x52800020 || (w&0xffffffe0)==0x320003e0; }
+/* __mac_mount on release kernels:
+ *   tbnz wF,#5,EPERM              ; no MNT_UNION mounts (absent before iOS 9,
+ *                                 ; a nested-union walk with CONFIG_UNION_MOUNTS)
+ *   tbz  wV,#0,..                 ; vp->v_flag & VROOT
+ *   ldrb/ldr; tbz wM,#6|#14,..    ; mnt_flag & MNT_ROOTFS
+ *   tbnz wF,#0,ok; mov wE,#1      ; else "/" may not be mounted read/write */
+static int dj_rootfs_remount(struct kd_ctx *c) {
+    size_t union_site=KD_NONE,rdonly=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        size_t end=r->off+r->size;
+        for(size_t p=(r->off+0x80+3)&~(size_t)3;p+16<=end;p+=4) {
+            uint32_t w=kd_word(c,p);
+            int eperm=0,zr=(w&31)==31;
+            /* `tbnz wF,#0,ok` (or its patched `b ok`) falls into EPERM; `tbz wF,#0`
+             * (or its patched `tbnz wzr,#0`) branches to it. */
+            if((dj_tb(w,0,1) && !zr) || da_b(w)) for(size_t q=p+4;q<p+16;q+=4) eperm|=dj_eperm(kd_word(c,q));
+            else if((dj_tb(w,0,0) || (dj_tb(w,0,1) && zr)) && kd_branch(c,p)>p) eperm=dj_eperm(kd_word(c,kd_branch(c,p)));
+            if(!eperm) continue;
+            size_t rootfs=KD_NONE,vroot=KD_NONE;
+            for(size_t q=p-4;q>=p-0x30;q-=4) if(dj_tb(kd_word(c,q),6,0) || dj_tb(kd_word(c,q),14,0)) { rootfs=q;break; }
+            /* A patched `b ok` directly follows the ROOTFS test, or the `orr #MNT_UPDATE`, and precedes EPERM. */
+            if(rootfs==KD_NONE || (da_b(w) && (!dj_eperm(kd_word(c,p+4)) ||
+               !(p-rootfs==4 || (p-rootfs==8 && (kd_word(c,p-4)&0x7f800000)==0x32000000))))) continue;
+            /* PAC authentication of vp->v_mount can separate the two tests. */
+            for(size_t q=rootfs-4;q>=rootfs-0x48;q-=4) if(dj_tb(kd_word(c,q),0,0)) { vroot=q;break; }
+            if(vroot==KD_NONE) continue;
+            if(da_b(w) && kd_branch(c,p)<=p) continue;
+            if(rdonly!=KD_NONE) return kp_unsupported("Ambiguous __mac_mount root filesystem checks");
+            rdonly=p;
+            unsigned flags=da_b(w)?32:w&31;
+            for(size_t q=vroot-4;q>=vroot-0x40;q-=4) {
+                uint32_t u=kd_word(c,q);
+                size_t t=kd_branch(c,q);
+                if(dj_tb(u,5,1) && ((u&31)==flags || (u&31)==31 || flags==32) && t!=KD_NONE && dj_eperm(kd_word(c,t))) { union_site=q;break; }
+            }
+        }
+    }
+    if(rdonly==KD_NONE) return kp_unsupported("No validated __mac_mount root filesystem checks");
+    uint32_t ro=kd_word(c,rdonly);
+    if(union_site!=KD_NONE && kd_add_word(c,union_site,(kd_word(c,union_site)&0xffffffe0)|31,"__mac_mount MNT_UNION rejection")) return -1;
+    if(dj_tb(ro,0,0) || (ro&0x7f00001f)==0x3700001f)
+        /* `tbz wF,#0,EPERM` (iOS 7-8) becomes `tbnz wzr,#0`, which never branches. */
+        return kd_add_word(c,rdonly,(ro&0xffffffe0)|0x0100001f,"__mac_mount read/write root rejection");
+    if(!da_b(ro)) {
+        size_t ok=kd_branch(c,rdonly);
+        int64_t d=(int64_t)kd_va(c,ok)-(int64_t)kd_va(c,rdonly);
+        ro=0x14000000|((uint32_t)(d>>2)&0x03ffffff);
+    }
+    return kd_add_word(c,rdonly,ro,"__mac_mount read/write root rejection");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
     case KP_TASK_CONVERSION:return dj_task_conversion(c);
     case KP_CONVERT_PORT_TO_MAP:return dj_convert_port_to_map(c);
+    case KP_ROOTFS_REMOUNT:return dj_rootfs_remount(c);
     default:return kp_unsupported("This jailbreak patch has no ARM64 finder");
     }
 }

@@ -313,11 +313,71 @@ static int wj_convert_port_to_map(struct wk_image *im) {
     return edges?0:kp_unsupported("No validated kernel-map conversion guard");
 }
 
+/* `tst.w rN,#imm` for 1, 0x20, 0x40 and 0x4000; returns rN or 16. */
+static unsigned wj_tst(const struct wk_image *im,size_t p,uint32_t imm) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    uint16_t want=imm==0x4000?0x4f80:(uint16_t)(0x0f00|imm);
+    if(imm==0x4000 ? (a&0xfff0)==0xf410 && b==want : (a&0xfff0)==0xf010 && b==want) return a&15;
+    return 16;
+}
+/* Conditional branch at p (16- or 32-bit) with condition `cond`, or NOP/B already written there. */
+static int wj_cond(const struct wk_image *im,size_t p,unsigned cond,size_t *to) {
+    int kind;*to=wk_branch(im,p,&kind);
+    uint16_t a=wk_u16(im,p);
+    if(kind!=1 || (a&0xf000)==0xb000) return 0;
+    return (wk_width(im,p)==2?(a>>8)&15:(a>>6)&15)==cond;
+}
+static int wj_movs1(const struct wk_image *im,size_t p) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    return (a&0xf8ff)==0x2001 || ((a&0xfbef)==0xf04f && (b&0x70ff)==0x0001);
+}
+/* __mac_mount: `tst.w rF,#0x20; bne EPERM` (MNT_UNION), `tst #1; beq` (VROOT),
+ * `tst #0x40|#0x4000; beq` (MNT_ROOTFS), `tst.w rF,#1; bne ok; movs rE,#1`. */
+static int wj_rootfs_remount(struct wk_image *im) {
+    const unsigned char nop[2]={0x00,0xbf},nopw[4]={0xaf,0xf3,0x00,0x80};
+    size_t union_site=SIZE_MAX,rdonly=SIZE_MAX,ok=SIZE_MAX;
+    for(size_t mi=0;mi<im->nmodules;mi++) {
+        struct wk_range code=im->modules[mi].text;
+        for(size_t p=code.start;p+12<=code.end;p+=wk_width(im,p)) {
+            unsigned f=wj_tst(im,p,1);size_t to,br=p+4,fall;
+            if(f==16) continue;
+            int kind;size_t target=wk_branch(im,br,&kind);
+            uint16_t a=wk_u16(im,br);
+            if(!(wj_cond(im,br,1,&to) || (kind==2 && (a&0xf800)!=0xf000) || (kind==2 && wk_width(im,br)==4))) continue;
+            if(kind==2) to=target;
+            fall=br+wk_width(im,br);
+            if(!wj_movs1(im,fall)) continue;
+            /* The ROOTFS and VROOT tests precede within a few instructions. */
+            size_t rootfs=SIZE_MAX,vroot=SIZE_MAX;
+            for(size_t q=p>code.start+0x30?p-0x30:code.start;q<p;q+=2) {
+                if(wj_tst(im,q,0x40)!=16 || wj_tst(im,q,0x4000)!=16) rootfs=q;
+                if(rootfs==SIZE_MAX && wj_tst(im,q,1)!=16) vroot=q;
+            }
+            if(rootfs==SIZE_MAX || vroot==SIZE_MAX) continue;
+            if(rdonly!=SIZE_MAX) return kp_unsupported("Ambiguous __mac_mount root filesystem checks");
+            rdonly=br;ok=to;
+            for(size_t q=vroot>code.start+0x40?vroot-0x40:code.start;q<vroot;q+=2)
+                if(wj_tst(im,q,0x20)==f) {
+                    size_t e,u=q+4;
+                    if((wj_cond(im,u,1,&e) && wj_movs1(im,e)) || wk_u16(im,u)==0xbf00 || (wk_u16(im,u)==0xf3af && wk_u16(im,u+2)==0x8000)) union_site=u;
+                }
+        }
+    }
+    if(rdonly==SIZE_MAX) {
+        /* xnu-2422 (iOS 7) introduced "Release kernels are not allowed to mount / as rw". */
+        if(im->xnu<2422) { kp_absent("This kernel predates the read-only root mount restriction");return 0; }
+        return kp_unsupported("No validated __mac_mount root filesystem checks");
+    }
+    if(union_site!=SIZE_MAX && wk_add(im,"__mac_mount MNT_UNION rejection",union_site,wk_width(im,union_site)==2?nop:nopw,wk_width(im,union_site))) return -1;
+    return wk_width(im,rdonly)==2?wk_b(im,"__mac_mount read/write root rejection",rdonly,ok):wj_bw(im,"__mac_mount read/write root rejection",rdonly,ok);
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
     case KP_TASK_CONVERSION:return wj_task_conversion(im);
     case KP_CONVERT_PORT_TO_MAP:return wj_convert_port_to_map(im);
+    case KP_ROOTFS_REMOUNT:return wj_rootfs_remount(im);
     default:return kp_unsupported("This jailbreak patch has no ARM32 finder");
     }
 }

@@ -34,7 +34,7 @@ Flags can be combined:
 - `--legacy-cs-validation`: Bypass the validated legacy code-signature result path.
 - `--nvram-kernel-only`: Permit reads and writes of kernel-only NVRAM variables.
 - `--iomfb-ap-bics`: Use AP burn-in compensation so the display works without sepOS (iOS 14+, A11+).
-- `--nand-preserve`: Reject automatic NAND epoch/signature migration and formatting when booting SSH ramdisks on devices older than A5.
+- `--nand-preserve`: Reject automatic NAND epoch/signature migration and formatting when booting SSH ramdisks. On A5/A6 PPN NAND, the kernel ignores the `nand-enable-reformat` boot-arg.
 - `--dry-run`: Report changes without writing a kernel.
 - `--report <path>`: Write a JSON report with patch status, file offsets, virtual addresses and original/replacement bytes.
 - `--no-symbols`: Disable symbol-table assistance during discovery.

@@ -554,8 +554,60 @@ static int np_signature_writes(const struct wk_image *im,const struct np_functio
     return count?0:-1;
 }
 
+/* PPN NAND only formats with nand-enable-reformat, so make that name unmatchable. */
+static int np_ppn_preserve(struct wk_image *im) {
+    static const char name[]="nand-enable-reformat";
+    unsigned strings=0;
+    for(size_t p=1;p+sizeof name<=im->len;p++) {
+        if(memcmp(im->b+p,name,sizeof name) || im->b[p-1]) continue;
+        struct wk_refs refs=wk_refs_to(im,wk_va(im,p));
+        if(refs.overflow || !refs.count)
+            return kp_unsupported("PPN nand-enable-reformat name has unresolved references");
+        uint32_t parser=0;
+        for(size_t i=0;i<refs.count;i++) {
+            size_t r=refs.positions[i];
+            uint16_t a=wk_u16(im,r);
+            unsigned rd=(a&0xff78)==0x4478 ? ((a&7)|((a>>4)&8)) :
+                        (a&0xf800)==0x4800 ? (unsigned)((a>>8)&7) :
+                        a==0xf8df ? (unsigned)(wk_u16(im,r+2)>>12) : 16;
+            if(rd!=0) return kp_unsupported("PPN nand-enable-reformat is not a parse-name argument");
+            /* Parsers are called by BL, or (iOS 5) by BLX through a literal pointer. */
+            uint32_t target=0,pointer[16]={0};
+            for(size_t q=r+wk_width(im,r);q<r+20 && q+4<=im->len;q+=wk_width(im,q)) {
+                uint16_t h=wk_u16(im,q);int kind;size_t t=wk_branch(im,q,&kind);
+                if(kind==3) { target=wk_va(im,t);break; }
+                if(kind) break;
+                size_t literal=SIZE_MAX;unsigned reg=16;
+                if((h&0xf800)==0x4800) {
+                    reg=(h>>8)&7;literal=wk_off(im,((wk_va(im,q)+4)&~3u)+(h&255)*4);
+                } else if(h==0xf8df) {
+                    reg=wk_u16(im,q+2)>>12;
+                    literal=wk_off(im,((wk_va(im,q)+4)&~3u)+(wk_u16(im,q+2)&0xfff));
+                }
+                if(reg<16 && literal!=SIZE_MAX && literal+4<=im->len)
+                    pointer[reg]=read_le32(im->b+literal)&~1u;
+                if((h&0xff87)==0x4780) {
+                    target=pointer[(h>>3)&15];
+                    break;
+                }
+            }
+            if(!target || (parser && parser!=target))
+                return kp_unsupported("PPN nand-enable-reformat references do not share one parser call");
+            parser=target;
+        }
+        const unsigned char renamed[1]={'X'};
+        if(kp_add(p,wk_va(im,p),renamed,1,"Ignore the PPN nand-enable-reformat boot-arg",1)) return -1;
+        strings++;
+    }
+    return strings ? 0 : kp_unsupported("PPN nand-enable-reformat boot-arg name was not found");
+}
+
 static int np_preserve(struct wk_image *im) {
     if(im->subtype==12) return kp_unsupported("NAND preservation does not apply to watchOS");
+    /* Some raw-NAND kernels also carry the PPN driver, so prefer the VFL path. */
+    if(!memmem(im->b,im->len,"[FTL:MSG] VFL_Format",20) &&
+       memmem(im->b,im->len,"Unformatted media requires nand-enable-reformat boot-arg",56))
+        return np_ppn_preserve(im);
     struct np_function f={0};size_t vfl,ftl,production,factory,epoch;
     const char *vfl_text="[FTL:MSG] VFL_Format";
     const char *ftl_text="[FTL:MSG] FTL_Format";

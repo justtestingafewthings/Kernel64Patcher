@@ -33,7 +33,7 @@ static const struct kp_descriptor kp_catalog[KP_COUNT] = {
     {"apfs-mount-auth", "APFS kernel-task mount authorization"},
     {"apfs-remount", "APFS root-volume read/write remount guard"},
     {"fairplay-validation", "legacy FairPlay executable validation"},
-    {"vm-map-protection", "vm_map maximum-protection and W^X protect guard"},
+    {"vm-map-protection", "vm_map_protect W^X execute strip"},
     {"amfi-vnode-validation", "legacy AMFI vnode-signature validation"},
     {"legacy-cs-validation", "legacy code-signature result path"},
     {"nand-preserve", "Reject automatic NAND migration and formatting during ramdisk boot"},

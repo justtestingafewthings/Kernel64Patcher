@@ -33,8 +33,8 @@ Flags can be combined:
 - `--apfs-mount-auth`: Bypass the validated APFS kernel-task mount authorization check.
 - `--apfs-remount`: Bypass the validated APFS root-volume read/write remount check.
 - `--fairplay-validation`: Bypass the validated legacy FairPlay executable-validation path.
-- `--vm-map-protection`: Bypass the validated `vm_map` protection guards. On ARM32 iPhone OS 2.0 this is the maximum-protection guard. On ARM64 (iOS 7+ and tvOS) it is the W^X execute strip in `vm_map_protect` (and `vm_map_enter` where it is inlined), plus `map_disallow_new_exec`.
-- `--vm-map-enter`: Keep execute permission on new writable mappings: the W^X execute strip reached from `mach_vm_allocate`/`mach_vm_map` (ARM64 iOS 7+ and tvOS).
+- `--vm-map-protection`: Keep execute permission on write+execute `mprotect`/`mach_vm_protect` requests. This patches the W^X execute strip in `vm_map_protect`, and in `vm_map_enter` where it is reached or inlined. ARM64 (iOS 7+ and tvOS) also clears `map_disallow_new_exec`. ARM32 support covers iPhone OS 2.0 to iOS 10 and watchOS 1–8, except watchOS 4. Earlier kernels have no strip. On iPhone OS 2.0, Pwnage's `vm_map_enter` patch bytes are kept.
+- `--vm-map-enter`: Keep execute permission on new writable mappings: the W^X execute strip in `vm_map_enter`, reached from `mach_vm_allocate`, `mach_vm_map` or `mmap` (iPhone OS 2.0+, watchOS 1+, ARM64 iOS 7+ and tvOS).
 - `--vm-fault-cs`: Take `vm_fault_enter`'s code-signing bypass path for every page (ARM64 iOS 12+ and tvOS). On iOS/tvOS 10–11 the inlined `cs_invalid_page` CS_KILL and CS_HARD tests are disabled instead, so invalid pages are neither rejected nor fatal.
 - `--amfi-vnode-validation`: Bypass the validated legacy AMFI vnode-signature checks.
 - `--legacy-cs-validation`: Bypass the validated legacy code-signature result path.

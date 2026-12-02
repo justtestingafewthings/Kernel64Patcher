@@ -733,6 +733,272 @@ static int wj_lwvm_rw(struct wk_image *im) {
     return 0;
 }
 
+/* XNU 1228 vm_map_enter `ldr r1,[sp,#0xac]; bics r1,r2; str r1,[sp,#0xac]`,
+ * patched as Pwnage did (0000) to keep its output byte-identical. */
+static int wj_pwnage_wx(const struct wk_image *im,size_t p) {
+    uint16_t a=wk_u16(im,p);
+    return im->xnu==1228 && p>=2 && wk_u16(im,p-2)==0x992b && wk_u16(im,p+2)==0x912b && (a==0x4391 || a==0);
+}
+/* `bic[s].w rD,rS,#4` (1) or its replacement `orr[s].w rD,rS,#0` (2);
+ * Thumb-1 `bics rD,rM` (3) or its replacement `orrs rD,rD` (4). */
+static int wj_bic_exec(const struct wk_image *im,size_t p,unsigned *d,unsigned *s,unsigned *m) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    *m=16;
+    if(wj_pwnage_wx(im,p)) { *d=*s=1;*m=2;return 4; }
+    if((a&0xffc0)==0x4380) { *d=*s=a&7;*m=(a>>3)&7;return 3; }
+    if((a&0xffc0)==0x4300 && (a&7)==((a>>3)&7)) { *d=*s=a&7;return 4; }
+    *d=(b>>8)&15;*s=a&15;
+    if(*d>12 || *s>12) return 0;
+    if((a&0xffe0)==0xf020 && (b&0xf0ff)==0x0004) return 1;
+    if((a&0xffef)==(0xf040|*s) && (b&0xf0ff)==0) return 2;
+    return 0;
+}
+/* `and[s].w/tst.w rN,#imm` with an 8-bit immediate; returns rN or 16. */
+static unsigned wj_and_imm(const struct wk_image *im,size_t p,unsigned imm) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    return (a&0xffe0)==0xf000 && (b&0xf0ff)==imm?a&15u:16u;
+}
+static int wj_mov(const struct wk_image *im,size_t p,unsigned *d,unsigned *m) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    if((a&0xff00)==0x4600) { *d=(a&7)|((a>>4)&8);*m=(a>>3)&15;return 1; }
+    if((a&0xffc0)==0) { *d=a&7;*m=(a>>3)&7;return 1; }
+    if(a==0xea4f && (b&0xf0f0)==0) { *d=(b>>8)&15;*m=b&15;return 1; }
+    return 0;
+}
+/* LDR/STR{,B,H} rT,[rN,#imm]; returns 1 for a load, 2 for a store. */
+static int wj_ldst(const struct wk_image *im,size_t p,unsigned *t,unsigned *n,int32_t *imm) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    if((a&0xf000)==0x6000) { *t=a&7;*n=(a>>3)&7;*imm=((a>>6)&31)*4;return a&0x800?1:2; }
+    if((a&0xf000)==0x7000) { *t=a&7;*n=(a>>3)&7;*imm=(a>>6)&31;return a&0x800?1:2; }
+    if((a&0xf000)==0x8000) { *t=a&7;*n=(a>>3)&7;*imm=((a>>6)&31)*2;return a&0x800?1:2; }
+    if((a&0xf000)==0x9000) { *t=(a>>8)&7;*n=13;*imm=(a&255)*4;return a&0x800?1:2; }
+    if((a&0xff80)==0xf880 && (a&0x60)!=0x60) { *t=b>>12;*n=a&15;*imm=b&0xfff;return a&0x10?1:2; }
+    if((a&0xff80)==0xf800 && (a&0x60)!=0x60 && (b&0x0f00)==0x0c00) { *t=b>>12;*n=a&15;*imm=-(int32_t)(b&255);return a&0x10?1:2; }
+    return 0;
+}
+/* Instructions of the Thumb function at fn, up to a return followed by a prologue. */
+static size_t wj_fn_insns(const struct wk_image *im,size_t fn,size_t *out,size_t cap) {
+    struct wk_range r=wk_code(im,fn);
+    if(!r.end) return 0;
+    size_t end=r.end-fn>0x2000?fn+0x2000:r.end,n=0;
+    for(size_t p=fn;p+4<=end && n<cap;p+=wk_width(im,p)) {
+        out[n++]=p;
+        uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+        if(n>8 && ((a&0xff00)==0xbd00 || (a==0xe8bd && (b&0x8000))) && (wk_u16(im,p+wk_width(im,p))&0xfe00)==0xb400) break;
+    }
+    return n;
+}
+static int wj_leaves(const struct wk_image *im,size_t p) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);int kind;
+    wk_branch(im,p,&kind);
+    return kind==2 || (a&0xff00)==0xbd00 || (a==0xe8bd && (b&0x8000)) || a==0x4770;
+}
+/* A conditional branch shortly after the test at ins[k] (possibly after
+ * further tests, such as used_for_jit) lands just before the strip at
+ * ins[j], or falls through to it. */
+static int wj_gates(const struct wk_image *im,const size_t *ins,size_t k,size_t j) {
+    for(size_t i=k+1;i<j && i<=k+6;i++) {
+        int kind;size_t to=wk_branch(im,ins[i],&kind);
+        if(kind==3 || wj_leaves(im,ins[i])) return 0;
+        if(kind!=1 || to==SIZE_MAX) continue;
+        if(to<=ins[j] && to+0x30>=ins[j]) return 1;
+        if(ins[j]-ins[i]>0x40) continue;
+        int through=1;
+        for(size_t q=i+1;q<j && through;q++) through=!wj_leaves(im,ins[q]);
+        if(through) return 1;
+    }
+    return 0;
+}
+/* Register a 16-bit Thumb instruction writes: 16 none, 17 a call (r0-r3), 18 a register list. */
+static unsigned wj_t1_dst(const struct wk_image *im,size_t p) {
+    uint16_t a=wk_u16(im,p);int kind;
+    if(wk_width(im,p)==4) { wk_branch(im,p,&kind);return kind==3?17:16; }
+    if(a<0x2000) return a&7;
+    if(a<0x4000) return (a&0xf800)==0x2800?16:(a>>8)&7;
+    if(a<0x4400) { unsigned op=(a>>6)&15;return op==8 || op==10 || op==11?16:a&7; }
+    if(a<0x4800) return (a&0xff00)==0x4400 || (a&0xff00)==0x4600?(a&7)|((a>>4)&8):16;
+    if(a<0x5000) return (a>>8)&7;
+    if(a<0x6000) return ((a>>9)&7)>=3?a&7:16;
+    if(a<0x9000) return a&0x800?a&7:16;
+    if(a<0xb000) return a<0xa000 && !(a&0x800)?16:(a>>8)&7;
+    if((a&0xfe00)==0xbc00 || (a&0xf800)==0xc800) return 18;
+    if((a&0xff00)==0xb200 || (a&0xff00)==0xba00) return a&7;
+    return 16;
+}
+/* Where a register's value at ins[k] comes from, following the path back
+ * through moves and into the branch that enters a cold block. */
+struct wj_val { unsigned kind; uint32_t a; int32_t b; };  /* 1 constant, 2 load slot, 3 other definition */
+static struct wj_val wj_t1_origin(const struct wk_image *im,const size_t *ins,size_t lo,size_t hi,size_t k,unsigned r) {
+    struct wj_val v={3,(uint32_t)ins[lo],(int32_t)r};
+    for(unsigned hops=0;k>lo;) {
+        if(wj_leaves(im,ins[k-1])) {
+            size_t q=lo;int kind;
+            while(q<hi && !(wk_branch(im,ins[q],&kind)==ins[k] && kind==1)) q++;
+            if(q==hi || ++hops>4) { v.a=(uint32_t)ins[k];v.b=(int32_t)r;return v; }
+            k=q;continue;
+        }
+        k--;
+        unsigned t,m,n;int32_t imm;uint16_t a=wk_u16(im,ins[k]);
+        if((a&0xf800)==0x2000 && ((a>>8)&7)==r) { v.kind=1;v.a=a&255;v.b=0;return v; }
+        if((a&0xffc0)==0x1c00 && (a&7)==r) { r=(a>>3)&7;continue; }
+        if(wj_mov(im,ins[k],&t,&m) && t==r) { r=m;continue; }
+        if(wj_ldst(im,ins[k],&t,&n,&imm)==1 && t==r) { v.kind=2;v.a=n;v.b=imm;return v; }
+        unsigned w=wj_t1_dst(im,ins[k]);
+        if(w==r || (w==17 && r<4) || (w==18 && (a>>r&1))) { v.a=(uint32_t)ins[k];v.b=(int32_t)r;return v; }
+    }
+    return v;
+}
+static int wj_same(struct wj_val x,struct wj_val y) { return x.kind==y.kind && x.a==y.a && x.b==y.b; }
+/* Thumb-1 (XNU 1228-1504 armv6): `movs rM,#4 ... bics rP,rM`. `movs rX,#4` is also
+ * KERN_INVALID_ARGUMENT, so values are traced and the execute test must decide the strip. */
+static int wj_wx_strip_t1(const struct wk_image *im,const size_t *ins,size_t lo,size_t j,int form,unsigned s,unsigned bm) {
+    struct wj_val src=wj_t1_origin(im,ins,lo,j,j,s);
+    if(form==3) { struct wj_val mask=wj_t1_origin(im,ins,lo,j,j,bm);if(mask.kind!=1 || mask.a!=4) return 0; }
+    unsigned bits=0,r;
+    for(size_t k=lo;k<j;k++) {
+        uint16_t a=wk_u16(im,ins[k]);unsigned h=0;
+        if((a&0xffc0)==0x4200 || (a&0xffc0)==0x4000) {
+            struct wj_val x=wj_t1_origin(im,ins,lo,j,k,a&7),y=wj_t1_origin(im,ins,lo,j,k,(a>>3)&7);
+            if(wj_same(x,src) && y.kind==1) h=y.a;
+            else if(wj_same(y,src) && x.kind==1) h=x.a;
+        }
+        else if((r=wj_lsls(im,ins[k],1))<16 && wj_same(wj_t1_origin(im,ins,lo,j,k,r),src)) h=2;
+        else if((r=wj_lsls(im,ins[k],2))<16 && wj_same(wj_t1_origin(im,ins,lo,j,k,r),src)) h=4;
+        if(h!=2 && h!=4 && h!=6) continue;
+        bits|=h;
+        if((h&4) && wj_gates(im,ins,k,j)) bits|=8;
+    }
+    return bits==14;
+}
+/* vm_map_protect/vm_map_enter clear VM_PROT_EXECUTE from W+X requests with
+ * `bic rD,rS,#4` after testing VM_PROT_WRITE and VM_PROT_EXECUTE on rS, a
+ * copy of it, or the slot it was loaded from (`and #6`, or bits 1 and 2). */
+static int wj_wx_strip(const struct wk_image *im,const size_t *ins,size_t j) {
+    unsigned d,s,t,n,m,bm;int32_t imm;
+    int form=wj_bic_exec(im,ins[j],&d,&s,&bm);
+    if(!form) return 0;
+    size_t lo=j;
+    while(lo && ins[lo-1]+0xc0>=ins[j]) lo--;
+    if(form>2) return wj_wx_strip_t1(im,ins,lo,j,form,s,bm);
+    uint32_t regs=1u<<s;
+    struct { unsigned n; int32_t imm; } slots[8];size_t ns=0;
+    for(size_t k=j;k-->lo;) {
+        if(wj_mov(im,ins[k],&t,&m) && (regs>>t&1)) regs|=1u<<m;
+        if(wj_ldst(im,ins[k],&t,&n,&imm)==1 && (regs>>t&1) && ns<8) { slots[ns].n=n;slots[ns++].imm=imm; }
+    }
+    for(size_t k=lo;k<j;k++)
+        if(wj_ldst(im,ins[k],&t,&n,&imm)==1)
+            for(size_t i=0;i<ns;i++) if(slots[i].n==n && slots[i].imm==imm) regs|=1u<<t;
+    /* A struct flag cleared in place (`ldr; bic; str` to the same field) is not a protection. */
+    for(size_t k=j+1;k<j+3;k++)
+        if(wj_ldst(im,ins[k],&t,&n,&imm)==2 && t==d && n!=13) {
+            unsigned t2,n2;int32_t imm2;
+            for(size_t i=lo;i<j;i++) if(wj_ldst(im,ins[i],&t2,&n2,&imm2)==1 && n2==n && imm2==imm) return 0;
+        }
+    unsigned bits=0,r;
+    /* A MAC-check fallback that also drops VM_PROT_WRITE is not W^X. */
+    for(size_t k=lo;k<j;k++) {
+        uint16_t a=wk_u16(im,ins[k]);
+        if((a&0xffe0)==0xf020 && (wk_u16(im,ins[k]+2)&0xf0ff)==2 && (regs>>(a&15)&1)) return 0;
+    }
+    /* The strip must depend on a test: it is IT-conditional, or a test's branch decides it. */
+    int gate=0;
+    for(size_t i=j>4?j-4:0;i<j;i++) {
+        uint16_t a=wk_u16(im,ins[i]);
+        if((a&0xff00)==0xbf00 && (a&15)) {
+            unsigned len=4;
+            while(!(a&(1u<<(4-len)))) len--;
+            if(j-i<=len) gate=1;
+        }
+    }
+    for(size_t k=lo;k<j;k++) {
+        unsigned h=0;
+        if((r=wj_and_imm(im,ins[k],6))<16 && (regs>>r&1)) h=4;
+        if(((r=wj_and_imm(im,ins[k],2))<16 || (r=wj_lsls(im,ins[k],1))<16) && (regs>>r&1)) h=1;
+        if(((r=wj_and_imm(im,ins[k],4))<16 || (r=wj_lsls(im,ins[k],2))<16) && (regs>>r&1)) h=2;
+        if(!h) continue;
+        bits|=(h&4?6:0)|(h&1?2:0)|(h&2?4:0);
+        gate|=wj_gates(im,ins,k,j);
+    }
+    return bits==6 && gate;
+}
+/* sysent: syscall 0 (indirect), 8 and 11 share nosys; returns syscall n's handler. */
+static size_t wj_syscall(const struct wk_image *im,unsigned n,int *thumb) {
+    size_t found=SIZE_MAX,fs=0;
+    /* Multiples of the real stride also line up nosys entries; the smallest wins. */
+    for(size_t s=12;s<=28 && found==SIZE_MAX;s+=4)
+        for(size_t mi=0;mi<im->nmaps;mi++) {
+            size_t start=im->maps[mi].off,end=start+im->maps[mi].size;
+            if(end-start<200*s) continue;
+            for(size_t p=(start+3)&~(size_t)3;p+200*s<=end;p+=4) {
+                const unsigned char *b=im->b+p;
+                uint32_t v0=read_le32(b);
+                if(!v0 || read_le32(b+8*s)!=v0 || read_le32(b+11*s)!=v0) continue;
+                int ok=1;
+                for(unsigned i=1;i<8 && ok;i++)
+                    for(unsigned k=0;k<i && ok;k++) ok=read_le32(b+i*s)!=read_le32(b+k*s);
+                for(unsigned i=0;i<200 && ok;i++) ok=wj_code(im,wk_off(im,read_le32(b+i*s)&~1u));
+                if(!ok) continue;
+                /* A run of nosys entries later in the same table repeats the pattern. */
+                if(found!=SIZE_MAX && p>found && (p-found)%s==0) continue;
+                if(found!=SIZE_MAX) return SIZE_MAX;
+                found=p;fs=s;
+            }
+        }
+    if(found==SIZE_MAX) return SIZE_MAX;
+    uint32_t v=read_le32(im->b+found+n*fs);
+    *thumb=v&1;
+    return wk_off(im,v&~1u);
+}
+/* Relax every W^X strip in the call trees (depth 4) of a Mach trap pair,
+ * a BSD syscall and a symbol; returns how many. */
+static int wj_wx_walk(struct wk_image *im,const unsigned traps[2],unsigned syscall,const char *sym,const char *name) {
+    static size_t level[1024],next[1024],seen[4096],ins[4096];
+    size_t nl=0,nn,ns=0,done[16],nd=0,f;int thumb;
+    for(size_t i=0;i<2;i++) if(traps[i] && (f=wj_trap(im,traps[i],&thumb))!=SIZE_MAX && thumb) level[nl++]=f;
+    if((f=wj_syscall(im,syscall,&thumb))!=SIZE_MAX && thumb) level[nl++]=f;
+    if((f=wk_symbol(im,sym))!=SIZE_MAX && wj_thumb_symbol(im,f)) level[nl++]=f;
+    for(unsigned depth=0;depth<5 && nl;depth++,nl=nn) {
+        nn=0;
+        for(size_t i=0;i<nl;i++) {
+            int dup=0;
+            for(size_t k=0;k<ns && !dup;k++) dup=seen[k]==level[i];
+            if(dup) continue;
+            if(ns<4096) seen[ns++]=level[i];
+            size_t n=wj_fn_insns(im,level[i],ins,4096);
+            for(size_t j=0;j<n;j++) {
+                int kind;size_t to=wk_branch(im,ins[j],&kind);
+                if(kind==3 && to!=SIZE_MAX && nn<1024 && depth<4) next[nn++]=to;
+                if(!wj_wx_strip(im,ins,j)) continue;
+                int again=0;
+                for(size_t k=0;k<nd && !again;k++) again=done[k]==ins[j];
+                if(again) continue;
+                if(nd==16) return kp_unsupported("Too many vm_map W^X strips");
+                done[nd++]=ins[j];
+            }
+        }
+        memcpy(level,next,nn*sizeof(*next));
+    }
+    for(size_t i=0;i<nd;i++) {
+        unsigned d,s,m;int form=wj_bic_exec(im,done[i],&d,&s,&m);
+        uint16_t a=(uint16_t)(0xf040|(wk_u16(im,done[i])&0x10)|s),b=(uint16_t)(d<<8);
+        if(form>2) a=wj_pwnage_wx(im,done[i])?0:(uint16_t)(0x4300|d<<3|d);
+        unsigned char bytes[4]={(unsigned char)a,(unsigned char)(a>>8),(unsigned char)b,(unsigned char)(b>>8)};
+        if(wk_add(im,name,done[i],bytes,form>2?2:4)) return -1;
+    }
+    return (int)nd;
+}
+/* mach_vm_protect / mprotect reach vm_map_protect; mach_vm_allocate,
+ * mach_vm_map and mmap reach vm_map_enter. */
+static int wj_vm_map_wx(struct wk_image *im,enum kp_id id) {
+    static const unsigned protect[2]={14,0},enter[2]={10,15};
+    if(im->xnu<1228) { kp_absent("This XNU generation predates the vm_map W^X strip");return 0; }
+    int rc=id==KP_VM_MAP_PROTECTION?wj_wx_walk(im,protect,74,"_vm_map_protect","vm_map W^X execute strip"):
+                                   wj_wx_walk(im,enter,197,"_vm_map_enter","vm_map W^X execute strip");
+    if(rc<0) return -1;
+    return rc?0:kp_unsupported("No validated vm_map W^X strip");
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
@@ -742,6 +1008,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_SANDBOX:return wj_sandbox(im);
     case KP_LWVM_RW:return wj_lwvm_rw(im);
     case KP_NOSUID:return wj_nosuid(im);
+    case KP_VM_MAP_ENTER:return wj_vm_map_wx(im,KP_VM_MAP_ENTER);
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(im->b,im->len,im->xnu,wj_va64,im);
     case KP_TFP_ANYONE:return wj_policy_pair(im,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");
     case KP_GET_TASK_ALLOW:return wj_policy_pair(im,jb_debug_hooks,sizeof(jb_debug_hooks)/sizeof(*jb_debug_hooks),"MAC debug check hook");

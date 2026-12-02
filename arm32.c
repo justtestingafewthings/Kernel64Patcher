@@ -423,27 +423,6 @@ static int wk_fairplay(struct wk_image *im) {
     const unsigned char yes[4]={1,0x40,0xa0,0xe3};
     return wk_add(im,"FairPlay validation result",early,yes,4);
 }
-/* Preserve Pwnage's unaligned XNU 1228 patch offset and surrounding bytes. */
-static int wk_vm_map_protection(struct wk_image *im) {
-    static const unsigned char original[]={0x2b,0x99,0x91,0x43,0x2b,0x91,0xcd,0xe7,0x04,0x24,0x1d,0xb0};
-    static const unsigned char patched[]={0x2b,0x99,0x00,0x00,0x2b,0x91,0xcd,0xe7,0x04,0x24,0x1d,0xb0};
-    const size_t n=sizeof(original);size_t old=SIZE_MAX,done=SIZE_MAX;unsigned old_count=0,done_count=0;
-    if(im->xnu!=1228) {
-        kp_absent("This XNU revision has no validated legacy vm_map maximum-protection signature");return 0;
-    }
-    struct wk_range text=im->modules[0].text;
-    if(!text.end || text.end-text.start<n) return -1;
-    for(size_t p=text.start;p+n<=text.end;p++) {
-        if(!memcmp(im->b+p,original,n)) { old=p;old_count++; }
-        if(!memcmp(im->b+p,patched,sizeof(patched))) { done=p;done_count++; }
-    }
-    if((old_count==1 && done_count) || (done_count==1 && old_count) || old_count>1 || done_count>1)
-        return kp_unsupported("vm_map maximum-protection signature is ambiguous or partially patched");
-    if(old_count!=1 && done_count!=1) return kp_unsupported("No validated legacy vm_map maximum-protection signature");
-    size_t p=old_count?old:done;
-    const unsigned char replacement[]={0x2b,0x99,0x00,0x00};
-    return kp_add(p,wk_va(im,p),replacement,sizeof(replacement),"vm_map maximum-protection guard",0);
-}
 /* iPhone OS 2.0 has two identical AMFI hash helpers; 3.1.3 has one.
  * Match the complete tail before changing its false result. */
 static int wk_amfi_vnode_validation(struct wk_image *im) {
@@ -909,7 +888,7 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
             break;
         case KP_STORAGE_KEYS:kp_absent("Legacy UID AES storage access targets ARM64 kernels");break;
         case KP_FAIRPLAY_VALIDATION:rc=wk_fairplay(&im);break;
-        case KP_VM_MAP_PROTECTION:rc=wk_vm_map_protection(&im);break;
+        case KP_VM_MAP_PROTECTION:rc=wj_vm_map_wx(&im,KP_VM_MAP_PROTECTION);break;
         case KP_AMFI_VNODE_VALIDATION:rc=wk_amfi_vnode_validation(&im);break;
         case KP_LEGACY_CS_VALIDATION:rc=wk_legacy_cs_validation(&im);break;
         case KP_NAND_PRESERVE:rc=wk_nand_preserve(&im);break;

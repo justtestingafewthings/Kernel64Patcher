@@ -741,6 +741,7 @@ static int wk_failure(struct wk_image *im,const char *anchor,const char *name,in
 }
 #include "nand.c"
 #include "nor_read.c"
+#include "arm32_jb.c"
 
 static int wk_nvram(struct wk_image *im) {
     struct nv_image *nv=calloc(1,sizeof(*nv));
@@ -917,7 +918,7 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
         case KP_DEBUGGER:rc=wk_debugger(&im);break;
         case KP_AMFI_GET_OUT_OF_MY_WAY:rc=wk_amfi_get_out_of_my_way(&im);break;
         case KP_IOMFB_AP_BICS:kp_absent("ARM32 IOMFB never selects SEP-backed BICS");rc=0;break;
-        default:rc=-1;break;
+        default:rc=id>=KP_TFP0?patch_arm32_jailbreak(&im,(enum kp_id)id):-1;break;
         }
         if(kp_finish(rc)) failed=1;
     }

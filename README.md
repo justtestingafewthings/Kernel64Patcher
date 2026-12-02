@@ -20,7 +20,7 @@ Use `--list-patches` to list independent long options. On ARM64, `-a` selects AM
 Flags can be combined:
 
 - `-a`: Patch AMFI.
-- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`, `--apfs-root-snapshot`, `--get-task-allow`, `--lwvm-rw`, `--vm-map-enter`.
+- `-j`: Apply every jailbreak patch validated for this kernel: `--tfp0`, `--task-conversion-eval`, `--convert-port-to-map`, `--rootfs-remount`, `--apfs-remount`, `--apfs-mount-auth`, `--sandbox`, `--vm-map-protection`, `--vm-fault-cs`, `--apfs-root-snapshot`, `--get-task-allow`, `--lwvm-rw`, `--vm-map-enter`, `--dounmount-vnode-rele`.
   - A member that is unsupported on the kernel is reported and skipped; naming it explicitly makes it mandatory.
   - Combine with `-a` for code signing.
   - Static kernel patches only take effect on boot paths that skip KPP/KTRR enforcement, such as checkm8 or patched-iBoot boots.
@@ -44,6 +44,7 @@ Flags can be combined:
 - `--task-conversion-eval`: Let any caller convert the kernel task port. This patches every inlined `task_conversion_eval` (iOS 10.3+, watchOS 3.2+).
 - `--convert-port-to-map`: Stop the "userspace has control access to a kernel map" panic, so a kernel task port can resolve the kernel map (iOS 14+, watchOS 7+).
 - `--rootfs-remount`: Allow union mounts and a read/write mount of `/` in `__mac_mount`. Not needed before iOS 7 or on watchOS 1.0, whose kernels do not reject it.
+- `--dounmount-vnode-rele`: Keep `dounmount`'s reference on the covered vnode, so mounting over and then unmounting `/` (for example a tmpfs or bind-mount overlay) does not panic (ARM64 iOS 9.3+ and tvOS).
 - `--sandbox`: Make the Sandbox (Seatbelt) file, mount, process and IOKit check hooks return 0. Label and execve-transition hooks keep containers intact. Hook slots come from xnu's ABI-stable `mac_policy_ops`; chained and PAC pointer metadata is preserved.
 - `--apfs-root-snapshot`: Boot the APFS live filesystem instead of the `com.apple.os.update-` snapshot (iOS/tvOS 11-14, watchOS 4-7). Not applicable on sealed-system-volume kernels.
 - `--tfp-anyone`: Let any process get any task port: the AMFI and Sandbox `proc_check_get_task*` / `expose_task` hooks return 0. AMFI's hook functions are found from its `mac_policy_ops` initialisation code.

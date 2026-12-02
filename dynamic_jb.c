@@ -893,6 +893,49 @@ static int dj_lwvm_rw(struct kd_ctx *c) {
     return 0;
 }
 
+/* dounmount(): `pvp = vnode_getparent(coveredvp); ...; vnode_rele(coveredvp);
+ * vnode_put(coveredvp); ...; lock_vnode_and_post(pvp, NOTE_WRITE=2); vnode_put(pvp)`.
+ * The rele call is vnode_rele_internal(vp, 0, 0, 0); NOPing it keeps a
+ * reference on the covered vnode, so unmounting over / does not panic (KPF). */
+static int dj_mov_x0(uint32_t w,unsigned *rn) { if((w&0xffe0ffff)!=0xaa0003e0) return 0; *rn=(w>>16)&31; return 1; }
+static int dj_dounmount_vnode_rele(struct kd_ctx *c) {
+    size_t site=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        size_t lo=r->off+0x100,hi=r->off+r->size;
+        for(size_t p=(lo+3)&~(size_t)3;p+0x420<=hi;p+=4) {
+            if(kd_word(c,p)!=0x52800001 || kd_word(c,p+4)!=0x52800002 || kd_word(c,p+8)!=0x52800003) continue;
+            unsigned rn,x;size_t call;
+            if(dj_mov_x0(kd_word(c,p-4),&rn)) call=p+12;
+            else if(dj_mov_x0(kd_word(c,p+12),&rn)) call=p+16;
+            else continue;
+            uint32_t cw=kd_word(c,call);
+            if(!da_bl(cw) && cw!=0xd503201f) continue;
+            if(!dj_mov_x0(kd_word(c,call+4),&x) || x!=rn || !da_bl(kd_word(c,call+8))) continue;
+            /* pvp from `mov x0,xV; bl vnode_getparent; mov xP,x0` shortly before. */
+            unsigned parent=32;
+            for(size_t q=call-12;q>=call-0x80 && q>=lo;q-=4) {
+                uint32_t w=kd_word(c,q);
+                if((w&0xffffffe0)==0xaa0003e0 && da_bl(kd_word(c,q-4)) && dj_mov_x0(kd_word(c,q-8),&x)) { parent=w&31;break; }
+            }
+            size_t lock=KD_NONE;
+            for(size_t q=call+4;q<call+0x400;q+=4) if(kd_word(c,q)==0x52800041 || kd_word(c,q)==0x321f03e1) { lock=q;break; }
+            if(lock==KD_NONE) continue;
+            size_t post;
+            if(dj_mov_x0(kd_word(c,lock-4),&x) && da_bl(kd_word(c,lock+4))) post=lock+4;
+            else if(dj_mov_x0(kd_word(c,lock+4),&x) && da_bl(kd_word(c,lock+8))) post=lock+8;
+            else continue;
+            if(parent==32) parent=x;
+            if(!dj_mov_x0(kd_word(c,post+4),&x) || x!=parent || !da_bl(kd_word(c,post+8))) continue;
+            if(site!=KD_NONE && site!=call) return kp_unsupported("Ambiguous dounmount covered-vnode release");
+            site=call;
+        }
+    }
+    if(site==KD_NONE) return kp_unsupported("No validated dounmount covered-vnode release");
+    return kd_add_word(c,site,0xd503201f,"dounmount covered-vnode vnode_rele");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -902,6 +945,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_SANDBOX:return dj_sandbox(c);
     case KP_VM_FAULT_CS:return dj_vm_fault_cs(c);
     case KP_LWVM_RW:return dj_lwvm_rw(c);
+    case KP_DOUNMOUNT_VNODE_RELE:return dj_dounmount_vnode_rele(c);
     case KP_VM_MAP_ENTER: {
         /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
         int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");

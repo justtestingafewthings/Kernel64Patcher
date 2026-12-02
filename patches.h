@@ -12,7 +12,8 @@ enum kp_id {
     KP_VM_MAP_PROTECTION, KP_AMFI_VNODE_VALIDATION, KP_LEGACY_CS_VALIDATION,
     KP_NAND_PRESERVE, KP_STORAGE_KEYS, KP_NOR_READ_BRIDGE, KP_NVRAM_KERNEL_ONLY, KP_DEBUGGER,
     KP_AMFI_GET_OUT_OF_MY_WAY, KP_IOMFB_AP_BICS, KP_TFP0, KP_TASK_CONVERSION,
-    KP_CONVERT_PORT_TO_MAP, KP_ROOTFS_REMOUNT, KP_SANDBOX, KP_VM_FAULT_CS, KP_COUNT
+    KP_CONVERT_PORT_TO_MAP, KP_ROOTFS_REMOUNT, KP_SANDBOX, KP_VM_FAULT_CS,
+    KP_APFS_ROOT_SNAPSHOT, KP_COUNT
 };
 struct kp_descriptor { const char *id, *description; };
 static const struct kp_descriptor kp_catalog[KP_COUNT] = {
@@ -46,7 +47,8 @@ static const struct kp_descriptor kp_catalog[KP_COUNT] = {
     {"convert-port-to-map", "Allow userspace control of the kernel map (iOS 14+)"},
     {"rootfs-remount", "Allow union mounts and a read/write mount of /"},
     {"sandbox", "Make the Sandbox file, mount, process and IOKit checks return 0"},
-    {"vm-fault-cs", "Take vm_fault_enter's code-signing bypass path for every page"}
+    {"vm-fault-cs", "Take vm_fault_enter's code-signing bypass path for every page"},
+    {"apfs-root-snapshot", "Boot the APFS live filesystem instead of the update snapshot"}
 };
 enum kp_status { KP_PENDING, KP_PLANNED, KP_ALREADY, KP_ABSENT, KP_UNSUPPORTED, KP_FAILED };
 struct kp_result { enum kp_status status; const char *reason; size_t matches, changes; };
@@ -75,7 +77,8 @@ static int kp_ignore_symbols;
                         KP_BIT(KP_LAUNCH_CONSTRAINTS) | KP_BIT(KP_DEVELOPER_MODE))
 #define KP_JB_BUNDLE (KP_BIT(KP_TFP0) | KP_BIT(KP_TASK_CONVERSION) | KP_BIT(KP_CONVERT_PORT_TO_MAP) | \
                       KP_BIT(KP_ROOTFS_REMOUNT) | KP_BIT(KP_APFS_REMOUNT) | KP_BIT(KP_APFS_MOUNT_AUTH) | \
-                      KP_BIT(KP_SANDBOX) | KP_BIT(KP_VM_MAP_PROTECTION) | KP_BIT(KP_VM_FAULT_CS))
+                      KP_BIT(KP_SANDBOX) | KP_BIT(KP_VM_MAP_PROTECTION) | KP_BIT(KP_VM_FAULT_CS) | \
+                      KP_BIT(KP_APFS_ROOT_SNAPSHOT))
 
 static void kp_begin(enum kp_id id) { kp.active=id;kp.active_first_edit=kp.count; }
 static void kp_absent(const char *reason) {

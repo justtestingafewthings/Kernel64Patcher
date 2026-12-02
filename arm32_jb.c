@@ -176,6 +176,26 @@ static const struct { unsigned short index, xnu; } jb_sandbox_hooks[]={
 #define JB_MPO_COUNT_LEGACY 314
 #define JB_MPO_COUNT 335
 
+/* APFS composes the boot snapshot name from "com.apple.os.update-"; renaming
+ * the prefix makes the lookup fail so the root stays on the live filesystem.
+ * Sealed system volumes (xnu-8019+) must boot their signed snapshot. */
+static int jb_apfs_root_snapshot(const unsigned char *b,size_t len,unsigned xnu,
+                                 uint64_t (*va)(const void *,size_t),const void *ctx) {
+    static const char name[]="com.apple.os.update-";
+    if(xnu>=8019) { kp_absent("Sealed system volume kernels boot their signed snapshot");return 0; }
+    unsigned found=0;
+    for(size_t p=1;p+sizeof(name)-1<=len;p++) {
+        if(b[p-1] || (b[p]!='c' && b[p]!='x') || memcmp(b+p+1,name+1,sizeof(name)-2)) continue;
+        uint64_t address=va(ctx,p);
+        if(address==UINT64_MAX || !address) continue;
+        if(kp_add(p,address,"x",1,"APFS root snapshot name prefix",1)) return -1;
+        found++;
+    }
+    if(!found) kp_absent("This kernel boots APFS without an update snapshot");
+    return 0;
+}
+static uint64_t wj_va64(const void *im,size_t p) { return wk_va((const struct wk_image *)im,p); }
+
 /* Second component of "root:xnu-MAJOR.MINOR". */
 static unsigned jb_xnu_minor(const unsigned char *b,size_t len) {
     const unsigned char *v=memmem(b,len,"root:xnu-",9);size_t prefix=9;
@@ -470,6 +490,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_CONVERT_PORT_TO_MAP:return wj_convert_port_to_map(im);
     case KP_ROOTFS_REMOUNT:return wj_rootfs_remount(im);
     case KP_SANDBOX:return wj_sandbox(im);
+    case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(im->b,im->len,im->xnu,wj_va64,im);
     default:return kp_unsupported("This jailbreak patch has no ARM32 finder");
     }
 }

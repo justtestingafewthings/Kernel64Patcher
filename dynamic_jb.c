@@ -2,6 +2,7 @@
  * code-signing, sandbox and entitlement relaxations. */
 
 static int dj_fileset(const struct kd_ctx *c) { return kd_word(c,12)==12; }
+static uint64_t dj_va64(const void *c,size_t p) { return kd_va((const struct kd_ctx *)c,p); }
 
 /* Raw, tagged (iOS 12+) and chained kernel-cache pointers. */
 static size_t dj_ptr(const struct kd_ctx *c,uint64_t v) {
@@ -614,6 +615,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_ROOTFS_REMOUNT:return dj_rootfs_remount(c);
     case KP_SANDBOX:return dj_sandbox(c);
     case KP_VM_FAULT_CS:return dj_vm_fault_cs(c);
+    case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(c->buf,c->len,c->xnu,dj_va64,c);
     default:return kp_unsupported("This jailbreak patch has no ARM64 finder");
     }
 }

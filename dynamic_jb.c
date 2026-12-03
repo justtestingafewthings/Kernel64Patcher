@@ -1209,6 +1209,120 @@ static int dj_persona(struct kd_ctx *c) {
            kd_add_word(c,site+20,0xd503201f,"spawn_validate_persona gid 0 check");
 }
 
+/* Zero padding between the last section and the end of the kernel's executable
+ * text segment (`__TEXT_EXEC`, or `__TEXT` before iOS 10); for filesets, the
+ * com.apple.kernel entry's. */
+static int dj_cave_region(const struct kd_ctx *c,size_t header,size_t *lo,size_t *hi) {
+    if(header>c->len || c->len-header<32) return 0;
+    uint32_t n=kd_word(c,header+16),bytes=kd_word(c,header+20);
+    size_t p=header+32,end=p+bytes;
+    if(bytes>c->len-p) return 0;
+    for(uint32_t i=0;i<n && p+8<=end;i++) {
+        uint32_t cmd=kd_word(c,p),size=kd_word(c,p+4);
+        if(size<8 || size>end-p) return 0;
+        if(cmd==0x80000035 && size>=32) {
+            size_t name=p+kd_word(c,p+24),entry=(size_t)kd_u64(c->buf+p+16);
+            if(name<p+size && !strcmp((const char *)c->buf+name,"com.apple.kernel")) return dj_cave_region(c,entry,lo,hi);
+        }
+        if(cmd==0x19 && size>=72 && (kd_word(c,p+60)&4)) {
+            int exec=!memcmp(c->buf+p+8,"__TEXT_EXEC\0",12),text=!memcmp(c->buf+p+8,"__TEXT\0",7);
+            /* Fileset entries record the exact size; the page tail is in vmsize. */
+            uint64_t fo=kd_u64(c->buf+p+40),fs=kd_u64(c->buf+p+48),vs=kd_u64(c->buf+p+32);uint32_t ns=kd_word(c,p+64);
+            if(vs>fs && fo<=c->len && vs<=c->len-fo) fs=vs;
+            if((exec || text) && ns && ns<=(size-72)/80 && fo<=c->len && fs<=c->len-fo) {
+                size_t last=0;
+                for(uint32_t j=0;j<ns;j++) {
+                    size_t s=p+72+(size_t)j*80,o=kd_word(c,s+48),z=(size_t)kd_u64(c->buf+s+40);
+                    if(o && o+z>last) last=o+z;
+                }
+                last=(last+15)&~(size_t)15;
+                size_t top=(size_t)(fo+fs);
+                while(top>last && !kd_executable(c,top-4)) top-=4;
+                if(last>fo && last<top && kd_executable(c,last)) { *lo=last;*hi=top; if(exec) return 1; }
+            }
+        }
+        p+=size;
+    }
+    return *hi>*lo;
+}
+/* Place position-independent code in the cave: reuse an identical copy left by
+ * a previous run, else the first zero span no planned edit uses. */
+static size_t dj_cave_put(const struct kd_ctx *c,const uint32_t *code,size_t n,const char *name) {
+    size_t lo=0,hi=0,bytes=n*4,at=KD_NONE;
+    if(!dj_cave_region(c,0,&lo,&hi) || hi-lo<bytes) return KD_NONE;
+    for(size_t p=lo;p+bytes<=hi && at==KD_NONE;p+=4) {
+        size_t k=0;
+        while(k<n && kd_word(c,p+4*k)==code[k]) k++;
+        if(k==n) at=p;
+    }
+    for(size_t p=lo;p+bytes<=hi && at==KD_NONE;p+=4) {
+        int free=1;
+        for(size_t k=0;k<bytes && free;k++) free=!c->buf[p+k];
+        for(size_t e=0;e<kp.count && free;e++) free=kp.edits[e].off>=p+bytes || kp.edits[e].off+kp.edits[e].size<=p;
+        if(free) at=p;
+    }
+    if(at==KD_NONE) return KD_NONE;
+    for(size_t k=0;k<n;k+=8) {
+        unsigned char b[32];size_t m=n-k<8?n-k:8;
+        for(size_t i=0;i<m;i++) for(unsigned j=0;j<4;j++) b[4*i+j]=(unsigned char)(code[k+i]>>(8*j));
+        if(kp_add(at+4*k,kd_va(c,at+4*k),b,4*m,name,0)) return KD_NONE;
+    }
+    return at;
+}
+static int dj_b(uint64_t from,uint64_t to,uint32_t *w) {
+    int64_t d=(int64_t)(to-from);
+    if((d&3) || d< -(INT64_C(1)<<27) || d>=(INT64_C(1)<<27)) return -1;
+    *w=0x14000000|((uint32_t)(d>>2)&0x03ffffff);
+    return 0;
+}
+/* AMFI's mpo_cred_label_update_execve, from its ops initialisation or static ops. */
+static size_t dj_amfi_execve(const struct kd_ctx *c) {
+    struct ka_scope s;unsigned base;
+    if(!ka_scope(c,&s)) {
+        size_t fn=dj_amfi_hook(c,&s,JB_MPO_CRED_LABEL_UPDATE_EXECVE,&base);
+        if(fn!=KD_NONE) return fn;
+    }
+    size_t ops=dj_policy_ops(c,"Apple Mobile File Integrity","AMFI");
+    return ops==KD_NONE?KD_NONE:dj_code_slot(c,ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*8);
+}
+/* Every return of AMFI's execve hook branches to a stub that ORs
+ * CS_PLATFORM_BINARY into *csflags (the 10th argument, at [sp,#8] on return)
+ * and then returns with the original `ret`/`retab`. */
+static int dj_platform_binary(struct kd_ctx *c) {
+    size_t fn=dj_amfi_execve(c),end;
+    if(fn==KD_NONE) return kp_unsupported("No AMFI cred_label_update_execve hook");
+    if(!kd_exec_bounds(c,fn,NULL,&end)) return -1;
+    uint32_t stub[6]={0xf94007f0,0xb4000090,0xb9400211,0x32060231,0xb9000211,0};
+    size_t sites[32],n=0,stubs[2]={KD_NONE,KD_NONE};uint32_t rets[2]={0xd65f03c0,0xd65f0fff};
+    /* A `bti c` landing pad sits before the function start the lookup reports. */
+    size_t key=kd_function(c,fn+8);
+    for(size_t q=fn;q+4<=end && q<fn+0x4000 && (q<fn+8 || kd_function(c,q)==key);q+=4) {
+        uint32_t w=kd_word(c,q);
+        size_t t=da_b(w)?kd_branch(c,q):KD_NONE;
+        int ours=t!=KD_NONE && kd_word(c,t)==stub[0] && kd_word(c,t+4)==stub[1] && kd_word(c,t+16)==stub[4];
+        if(!da_ret(w) && !ours) continue;
+        if(w==0xd65f0bff) return kp_unsupported("AMFI execve hook returns with retaa");
+        if(n==32) return kp_unsupported("Too many AMFI execve hook returns");
+        sites[n++]=q;
+    }
+    if(!n) return kp_unsupported("AMFI execve hook has no validated return");
+    for(size_t i=0;i<n;i++) {
+        uint32_t w=kd_word(c,sites[i]);
+        if(da_b(w)) w=kd_word(c,kd_branch(c,sites[i])+20);
+        unsigned k=w==rets[1];
+        if(w!=rets[k]) return kp_unsupported("AMFI execve hook return is not ret or retab");
+        if(stubs[k]==KD_NONE) {
+            stub[5]=w;
+            if((stubs[k]=dj_cave_put(c,stub,6,"platform-binary csflags stub"))==KD_NONE)
+                return kp_unsupported("No room for the platform-binary stub in kernel text padding");
+        }
+        uint32_t b;
+        if(dj_b(kd_va(c,sites[i]),kd_va(c,stubs[k]),&b)) return kp_unsupported("platform-binary stub is out of branch range");
+        if(kd_add_word(c,sites[i],b,"AMFI execve hook return")) return -1;
+    }
+    return 0;
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -1224,6 +1338,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_CSOPS:return dj_csops(c);
     case KP_PROTOBOX:return dj_protobox(c);
     case KP_PERSONA:return dj_persona(c);
+    case KP_PLATFORM_BINARY:return dj_platform_binary(c);
     case KP_VM_MAP_ENTER: {
         /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
         int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");

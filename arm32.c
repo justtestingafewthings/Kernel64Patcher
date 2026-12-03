@@ -972,7 +972,9 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
         case KP_AMFI_TRUST:rc=wk_amfi(&im);break;
         case KP_CS_ENFORCEMENT:case KP_LIBRARY_VALIDATION:rc=wk_policy(&im,(enum kp_id)id);break;
         case KP_AMFI_SHA1:
-            if(im.xnu<8019) kp_absent("This XNU generation predates the targeted SHA-1 policy");
+            /* Every ARM64 kernel with the policy logs this when it rejects a hash type. */
+            if(im.xnu<8019 || !memmem(im.b,im.len,"Hash type is not SHA256",23))
+                kp_absent("This kernel's AMFI has no SHA-1 code-directory policy");
             else rc=kp_unsupported("ARM SHA-1 policy finder unavailable");
             break;
         case KP_LAUNCH_CONSTRAINTS:case KP_DEVELOPER_MODE:

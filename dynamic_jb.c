@@ -1034,6 +1034,101 @@ static int dj_apfs_sealed_livefs(struct kd_ctx *c) {
     return 0;
 }
 
+/* sysent: exit..wait4 take (1,0,3,3,3,1,4) arguments of 4 bytes each, kept in
+ * the int16 pair ending every entry; old creat (8) and old execv (11) share nosys. */
+static size_t dj_syscall(const struct kd_ctx *c,unsigned n) {
+    static const unsigned char nargs[7]={1,0,3,3,3,1,4};
+    size_t found=KD_NONE,fs=0;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!dj_data_region(r)) continue;
+        for(size_t s=16;s<=40;s+=8) {
+            if(r->size<200*s) continue;
+            for(size_t p=(r->off+7)&~(size_t)7;p+200*s<=r->off+r->size;p+=8) {
+                int ok=1;
+                for(unsigned k=0;k<7 && ok;k++) {
+                    uint32_t v=read_le32(c->buf+p+(k+1)*s+s-4);
+                    ok=v==((uint32_t)nargs[k]|(uint32_t)nargs[k]<<18);
+                }
+                if(!ok || kd_u64(c->buf+p+8*s)!=kd_u64(c->buf+p+11*s)) continue;
+                for(unsigned k=0;k<200 && ok;k++) ok=dj_code_slot(c,p+k*s)!=KD_NONE;
+                if(!ok) continue;
+                if(found!=KD_NONE) return KD_NONE;
+                found=p;fs=s;
+            }
+        }
+    }
+    return found==KD_NONE?KD_NONE:dj_code_slot(c,found+n*fs);
+}
+/* Follow an argument-unpacking thunk's tail branch. */
+static size_t dj_tail(const struct kd_ctx *c,size_t fn) {
+    for(size_t q=fn;q<fn+0x40;q+=4) {
+        uint32_t w=kd_word(c,q);
+        if(da_b(w)) return kd_branch(c,q);
+        if(da_bl(w) || da_ret(w) || kd_prologue(w)) break;
+    }
+    return fn;
+}
+/* The branch target unlocks and returns EINVAL: `mov wE,#22` after at most a
+ * register move, an unlock call and unconditional branches. */
+static int dj_einval(const struct kd_ctx *c,size_t t) {
+    for(unsigned i=0;i<8 && t!=KD_NONE;i++) {
+        uint32_t w=kd_word(c,t);
+        if((w&0xffffffe0)==0x528002c0) return 1;
+        if(da_b(w)) t=kd_branch(c,t);
+        else if(da_bl(w) || (w&0xffe0ffe0)==0xaa0003e0) t+=4;
+        else return 0;
+    }
+    return 0;
+}
+/* `mov wR,#1; movk wR,#0x1000,lsl#16` or `mov wR,#0x10000000; movk wR,#1` ending at q. */
+static int dj_cs_valid_mask(const struct kd_ctx *c,size_t q) {
+    uint32_t w=kd_word(c,q),v=kd_word(c,q-4);unsigned t=w&31;
+    return ((w&0xffffffe0)==0x72a20000 && (v==(0x52800020|t) || v==(0x320003e0|t))) ||
+           (w==(0x72800020|t) && v==(0x52a20000|t));
+}
+/* csops_internal refuses CS_OPS_BLOB, ENTITLEMENTS_BLOB, IDENTITY, TEAMID and
+ * DER_ENTITLEMENTS_BLOB with EINVAL unless csflags has CS_VALID|CS_DEBUGGED
+ * (0x10000001 built by a mov/movk pair), via `tst; b.eq` or `and; cbz`.
+ * Before CS_DEBUGGED (iOS 7-8) the guard is `ldrb wF,[p,#csflags]; tbz wF,#0`.
+ * Each guard branch becomes a NOP. */
+static int dj_csops(struct kd_ctx *c) {
+    size_t fn=dj_syscall(c,169);
+    if(fn==KD_NONE) return kp_unsupported("No unique sysent csops entry");
+    fn=dj_tail(c,fn);
+    if(fn==KD_NONE || kd_function(c,fn)!=fn) return kp_unsupported("No csops_internal function");
+    size_t sites[16],n=0,end,stop;
+    if(!kd_exec_bounds(c,fn,NULL,&end)) return -1;
+    for(stop=fn;stop+8<=end && stop<fn+0x3000 && kd_function(c,stop)==fn;stop+=4) {}
+    unsigned mask=0;
+    for(size_t q=fn+4;q<stop;q+=4) if(dj_cs_valid_mask(c,q)) mask|=1u<<(kd_word(c,q)&31);
+    for(int legacy=0;legacy<2 && !n;legacy++)
+        for(size_t q=fn;q<stop;q+=4) {
+            uint32_t w=kd_word(c,q),x=kd_word(c,q+4);unsigned r=(w>>16)&31,t=w&31;
+            /* A mask built just before the test, or a hoisted one whose guard returns EINVAL. */
+            int local=0,hoisted=0;
+            if(!legacy && (mask>>r&1)) {
+                for(size_t p=q-4;p>fn && q-p<=64 && !local;p-=4) {
+                    if(dj_cs_valid_mask(c,p) && (kd_word(c,p)&31)==r) local=1;
+                    else if(dj_writes(kd_word(c,p),r) || (kd_word(c,p)&0xffe0ffe0)==(0x2a0003e0|r)) break;
+                }
+                hoisted=!local && r>=19;
+            }
+            int test=(local || hoisted) && ((w&0x7f20fc1f)==0x6a00001f || (w&0x7f20fc00)==0x0a000000),guard;
+            if(legacy) guard=(w&0xffc00000)==0x39400000 && (x&0xfff8001f)==(0x36000000|t);
+            else guard=test && ((w&0x7f20fc1f)==0x6a00001f ? (x&0xff00001f)==0x54000000 : (x&0x7f00001f)==(0x34000000|t));
+            size_t to=guard?kd_branch(c,q+4):KD_NONE;
+            if(guard) guard=to>q && to<stop && (local || dj_einval(c,to));
+            else if(x==0xd503201f) guard=legacy?(w&0xffc00000)==0x39400000:test;
+            if(!guard) continue;
+            if(n==sizeof(sites)/sizeof(*sites)) return kp_unsupported("Too many csops CS_VALID guards");
+            sites[n++]=q+4;
+        }
+    if(!n) return kp_unsupported("No validated csops CS_VALID guard");
+    for(size_t i=0;i<n;i++) if(kd_add_word(c,sites[i],0xd503201f,"csops CS_VALID guard")) return -1;
+    return 0;
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -1046,6 +1141,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_DOUNMOUNT_VNODE_RELE:return dj_dounmount_vnode_rele(c);
     case KP_NOSUID:return dj_nosuid(c);
     case KP_APFS_SEALED_LIVEFS:return dj_apfs_sealed_livefs(c);
+    case KP_CSOPS:return dj_csops(c);
     case KP_VM_MAP_ENTER: {
         /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
         int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");

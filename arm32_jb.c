@@ -922,29 +922,31 @@ static int wj_wx_strip(const struct wk_image *im,const size_t *ins,size_t j) {
     }
     return bits==6 && gate;
 }
-/* sysent: syscall 0 (indirect), 8 and 11 share nosys; returns syscall n's handler. */
+/* sysent: exit..wait4 take (1,0,3,3,3,1,4) arguments, in an int16 that starts
+ * (before iOS 8) or ends each entry; old creat (8) and old execv (11) share nosys.
+ * Returns syscall n's handler. */
 static size_t wj_syscall(const struct wk_image *im,unsigned n,int *thumb) {
+    static const uint16_t nargs[7]={1,0,3,3,3,1,4};
     size_t found=SIZE_MAX,fs=0;
-    /* Multiples of the real stride also line up nosys entries; the smallest wins. */
-    for(size_t s=12;s<=28 && found==SIZE_MAX;s+=4)
-        for(size_t mi=0;mi<im->nmaps;mi++) {
-            size_t start=im->maps[mi].off,end=start+im->maps[mi].size;
-            if(end-start<200*s) continue;
-            for(size_t p=(start+3)&~(size_t)3;p+200*s<=end;p+=4) {
-                const unsigned char *b=im->b+p;
-                uint32_t v0=read_le32(b);
-                if(!v0 || read_le32(b+8*s)!=v0 || read_le32(b+11*s)!=v0) continue;
+    for(size_t mi=0;mi<im->nmaps;mi++) {
+        size_t start=im->maps[mi].off,end=start+im->maps[mi].size;
+        for(size_t s=12;s<=32;s+=4) {
+            if(end-start<202*s) continue;
+            for(size_t q=(start+s+1)&~(size_t)1;q+201*s<=end;q+=2) {
                 int ok=1;
-                for(unsigned i=1;i<8 && ok;i++)
-                    for(unsigned k=0;k<i && ok;k++) ok=read_le32(b+i*s)!=read_le32(b+k*s);
-                for(unsigned i=0;i<200 && ok;i++) ok=wj_code(im,wk_off(im,read_le32(b+i*s)&~1u));
+                for(unsigned k=0;k<7 && ok;k++) ok=wk_u16(im,q+(k+1)*s)==nargs[k];
                 if(!ok) continue;
-                /* A run of nosys entries later in the same table repeats the pattern. */
-                if(found!=SIZE_MAX && p>found && (p-found)%s==0) continue;
-                if(found!=SIZE_MAX) return SIZE_MAX;
-                found=p;fs=s;
+                for(size_t co=q-s+4-((q-s+4)&3);co<q+s;co+=4) {
+                    if(co==q || (co<q && q-co<4) || read_le32(im->b+co+8*s)!=read_le32(im->b+co+11*s)) continue;
+                    int code=1;
+                    for(unsigned i=1;i<200 && code;i++) code=wj_code(im,wk_off(im,read_le32(im->b+co+i*s)&~1u));
+                    if(!code) continue;
+                    if(found!=SIZE_MAX && found!=co) return SIZE_MAX;
+                    found=co;fs=s;
+                }
             }
         }
+    }
     if(found==SIZE_MAX) return SIZE_MAX;
     uint32_t v=read_le32(im->b+found+n*fs);
     *thumb=v&1;
@@ -999,6 +1001,140 @@ static int wj_vm_map_wx(struct wk_image *im,enum kp_id id) {
     return rc?0:kp_unsupported("No validated vm_map W^X strip");
 }
 
+/* Thumb-2 modified immediate (ThumbExpandImm). */
+static uint32_t wj_mimm(uint16_t a,uint16_t b) {
+    uint32_t v=((a>>10)&1u)<<11|((b>>12)&7u)<<8|(b&255u),imm8=b&255u;
+    if(!(v>>10)) switch((v>>8)&3) {
+        case 0:return imm8;
+        case 1:return imm8<<16|imm8;
+        case 2:return imm8<<24|imm8<<8;
+        default:return imm8*0x01010101u;
+    }
+    uint32_t x=0x80|(v&0x7f),r=v>>7;
+    return x>>r|x<<(32-r);
+}
+/* Thumb instructions of fn like wj_fn_insns, stepping over TBB/TBH tables
+ * bounded by the preceding `cmp #n`. */
+static size_t wj_fn_insns_tables(const struct wk_image *im,size_t fn,size_t *out,size_t cap) {
+    struct wk_range r=wk_code(im,fn);
+    if(!r.end) return 0;
+    size_t end=r.end-fn>0x2000?fn+0x2000:r.end,n=0;
+    for(size_t p=fn;p+4<=end && n<cap;) {
+        out[n++]=p;
+        uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+        if(n>8 && ((a&0xff00)==0xbd00 || (a==0xe8bd && (b&0x8000))) && (wk_u16(im,p+wk_width(im,p))&0xfe00)==0xb400) break;
+        p+=wk_width(im,p);
+        if(a!=0xe8df || (b&0xffe0)!=0xf000) continue;
+        /* The index is often a copy or reload of the compared register. */
+        unsigned entries=0;
+        for(size_t k=n-1;k>0 && k+8>n && !entries;k--) {
+            uint16_t c=wk_u16(im,out[k-1]),d=wk_u16(im,out[k-1]+2);
+            if((c&0xf800)==0x2800) entries=(c&255)+1;
+            else if((c&0xfbf0)==0xf1b0 && (d&0x8f00)==0x0f00) entries=wj_mimm(c,d)+1;
+        }
+        if(!entries || entries>256) return 0;
+        p+=((b&0x10)?2:1)*entries;
+        p=(p+1)&~(size_t)1;
+    }
+    return n;
+}
+static int wj_ldr_imm(const struct wk_image *im,size_t p,uint16_t op,unsigned *t,unsigned *n,uint32_t *off) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    if((a&0xfff0)!=op) return 0;
+    *n=a&15;*t=b>>12;*off=b&0xfff;
+    return 1;
+}
+/* `movt rM,#0x1000` at ins[i] after `movs|mov.w rM,#1` (up to two instructions earlier). */
+static int wj_cs_valid_mask(const struct wk_image *im,const size_t *ins,size_t i) {
+    unsigned m=wk_u16(im,ins[i]+2)>>8;
+    if(wk_u16(im,ins[i])!=0xf2c1 || (wk_u16(im,ins[i]+2)&0xf0ff) || m>14) return 0;
+    for(size_t k=i;k>0 && k+3>i;k--) {
+        uint16_t a=wk_u16(im,ins[k-1]),e=wk_u16(im,ins[k-1]+2);
+        if((m<8 && a==(0x2001|m<<8)) || (a==0xf04f && e==(0x0001|m<<8))) return 1;
+    }
+    return 0;
+}
+/* csops_internal refuses CS_OPS_BLOB, ENTITLEMENTS_BLOB, IDENTITY and TEAMID
+ * with EINVAL unless p_csflags has CS_VALID|CS_DEBUGGED: `ldr.w rF,[p,#csflags];
+ * movs rM,#1; movt rM,#0x1000; tst rF,rM`. The test becomes `tst rM,rM`, which
+ * is never zero. Before CS_DEBUGGED the guard is `ldrb.w rF,[p,#csflags];
+ * tst.w rF,#1` (or `lsls #31`), whose load becomes `movs rF,#1; nop`.
+ * The csflags offset comes from CS_OPS_MARKHARD's `orr rC,rF,#0x100` store
+ * (absent once csflags moved to proc_ro, watchOS 8). */
+static int wj_csops(struct wk_image *im) {
+    static size_t ins[4096];
+    if(im->xnu<2107) { kp_absent("csops has no CS_VALID query guard before iOS 6");return 0; }
+    int thumb=0;
+    size_t fn=wj_syscall(im,169,&thumb);
+    if(fn==SIZE_MAX || !wj_code(im,fn) || !thumb) return kp_unsupported("No unique Thumb sysent csops entry");
+    /* iOS 6+ csops is a thunk ending in a tail call to csops_internal. */
+    for(size_t p=fn,i=0;i<16;i++,p+=wk_width(im,p)) {
+        int kind;size_t to=wk_branch(im,p,&kind);
+        if(kind<2) continue;
+        size_t q=p+wk_width(im,p);uint16_t h=wk_u16(im,q);
+        if((h&0xff80)==0xb000) h=wk_u16(im,q+2);
+        if(kind==2 || (h&0xff00)==0xbd00) fn=to;
+        break;
+    }
+    size_t n=fn==SIZE_MAX?0:wj_fn_insns_tables(im,fn,ins,4096);
+    uint32_t csflags=0;unsigned mask=0;
+    for(size_t i=0;i+2<n;i++) {
+        unsigned t,b;uint32_t off,o2;
+        uint16_t c=wk_u16(im,ins[i+1]),d=wk_u16(im,ins[i+1]+2);
+        if(wj_cs_valid_mask(im,ins,i)) mask|=1u<<((wk_u16(im,ins[i]+2)>>8)&15);
+        if(!wj_ldr_imm(im,ins[i],0xf8d0,&t,&b,&off) || (c&0xfbff)!=(0xf040|t) || (d&0x8000) || wj_mimm(c,d)!=0x100) continue;
+        for(size_t k=i+2;k<n && k<i+5;k++) {
+            unsigned st,sb;
+            if(wj_ldr_imm(im,ins[k],0xf8c0,&st,&sb,&o2) && st==((d>>8)&15u) && sb==b && o2==off) {
+                if(csflags && csflags!=off) return kp_unsupported("Ambiguous csops p_csflags offset");
+                csflags=off;
+            }
+        }
+    }
+    size_t sites[16],ns=0;int legacy;
+    for(legacy=0;legacy<(csflags?2:1) && !ns;legacy++)
+        for(size_t i=1;i+1<n;i++) {
+            unsigned t,b;uint32_t off;
+            uint16_t a=wk_u16(im,ins[i]),e=wk_u16(im,ins[i]+2);
+            if(legacy) {
+                uint16_t x=wk_u16(im,ins[i+1]),y=wk_u16(im,ins[i+1]+2);
+                int load=wj_ldr_imm(im,ins[i],0xf890,&t,&b,&off) && off==csflags;
+                int done=(a&0xf8ff)==0x2001 && e==0xbf00;
+                if(done) t=(a>>8)&7;
+                if(load+done==0 || t>7) continue;
+                if(done) x=wk_u16(im,ins[i+1]+2),y=wk_u16(im,ins[i+1]+4);
+                if(!((x==(0xf010|t) && y==0x0f01) || (x&0xfff8)==(0x07c0|t<<3))) continue;
+                if(ns==16) return kp_unsupported("Too many csops CS_VALID guards");
+                sites[ns++]=ins[i];
+                continue;
+            }
+            unsigned rn,rm;
+            if((a&0xffc0)==0x4200) { rn=a&7;rm=(a>>3)&7; }
+            else if((a&0xfff0)==0xea10 && (e&0xfff0)==0x0f00) { rn=a&15;rm=e&15; }
+            else continue;
+            if(!(mask>>rm&1)) continue;
+            /* A mask built just before the test, or a hoisted one tested against p_csflags. */
+            int local=0,loaded=0;
+            for(size_t k=i;k>0 && k+8>i;k--) {
+                if(wj_cs_valid_mask(im,ins,k-1) && wk_u16(im,ins[k-1]+2)==rm<<8) local=1;
+                if(csflags && wj_ldr_imm(im,ins[k-1],0xf8d0,&t,&b,&off) && off==csflags && (t==rn || rn==rm)) loaded=1;
+            }
+            if(!local && (!loaded || rm<4)) continue;
+            if(ns==16) return kp_unsupported("Too many csops CS_VALID guards");
+            sites[ns++]=ins[i];
+        }
+    if(!ns) return kp_unsupported("No validated csops CS_VALID guard");
+    for(size_t i=0;i<ns;i++) {
+        size_t p=sites[i];uint16_t a=wk_u16(im,p),e=wk_u16(im,p+2),h[2]={0,0};size_t w=2;
+        if(legacy==2) { h[0]=(uint16_t)(0x2001|((((a&0xf8ff)==0x2001)?(a>>8)&7:e>>12)<<8));h[1]=0xbf00;w=4; }
+        else if((a&0xffc0)==0x4200) h[0]=(uint16_t)(0x4200|((a>>3)&7)<<3|((a>>3)&7));
+        else { h[0]=(uint16_t)(0xea10|(e&15));h[1]=e;w=4; }
+        unsigned char bytes[4]={(unsigned char)h[0],(unsigned char)(h[0]>>8),(unsigned char)h[1],(unsigned char)(h[1]>>8)};
+        if(wk_add(im,"csops CS_VALID guard",p,bytes,w)) return -1;
+    }
+    return 0;
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
@@ -1008,6 +1144,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_SANDBOX:return wj_sandbox(im);
     case KP_LWVM_RW:return wj_lwvm_rw(im);
     case KP_NOSUID:return wj_nosuid(im);
+    case KP_CSOPS:return wj_csops(im);
     case KP_VM_MAP_ENTER:return wj_vm_map_wx(im,KP_VM_MAP_ENTER);
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(im->b,im->len,im->xnu,wj_va64,im);
     case KP_TFP_ANYONE:return wj_policy_pair(im,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");

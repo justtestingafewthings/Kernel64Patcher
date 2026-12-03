@@ -14,7 +14,7 @@ enum kp_id {
     KP_AMFI_GET_OUT_OF_MY_WAY, KP_IOMFB_AP_BICS, KP_TFP0, KP_TASK_CONVERSION,
     KP_CONVERT_PORT_TO_MAP, KP_ROOTFS_REMOUNT, KP_SANDBOX, KP_VM_FAULT_CS,
     KP_APFS_ROOT_SNAPSHOT, KP_TFP_ANYONE, KP_GET_TASK_ALLOW, KP_LWVM_RW,
-    KP_VM_MAP_ENTER, KP_DOUNMOUNT_VNODE_RELE, KP_NOSUID, KP_APFS_SEALED_LIVEFS, KP_COUNT
+    KP_VM_MAP_ENTER, KP_DOUNMOUNT_VNODE_RELE, KP_NOSUID, KP_APFS_SEALED_LIVEFS, KP_CSOPS, KP_COUNT
 };
 struct kp_descriptor { const char *id, *description; };
 static const struct kp_descriptor kp_catalog[KP_COUNT] = {
@@ -56,7 +56,8 @@ static const struct kp_descriptor kp_catalog[KP_COUNT] = {
     {"vm-map-enter", "Keep execute on new writable mappings (vm_map_enter W^X strip)"},
     {"dounmount-vnode-rele", "Keep dounmount's covered-vnode reference so unmounting over / does not panic"},
     {"nosuid", "Stop mount_common forcing MNT_NOSUID, so setuid binaries work on new mounts"},
-    {"apfs-sealed-livefs", "Allow booting the live filesystem of a sealed APFS volume and a broken seal"}
+    {"apfs-sealed-livefs", "Allow booting the live filesystem of a sealed APFS volume and a broken seal"},
+    {"csops", "Let csops return entitlements, blobs and identity of processes without CS_VALID"}
 };
 enum kp_status { KP_PENDING, KP_PLANNED, KP_ALREADY, KP_ABSENT, KP_UNSUPPORTED, KP_FAILED };
 struct kp_result { enum kp_status status; const char *reason; size_t matches, changes; };
@@ -87,7 +88,8 @@ static int kp_ignore_symbols;
                       KP_BIT(KP_ROOTFS_REMOUNT) | KP_BIT(KP_APFS_REMOUNT) | KP_BIT(KP_APFS_MOUNT_AUTH) | \
                       KP_BIT(KP_SANDBOX) | KP_BIT(KP_VM_MAP_PROTECTION) | KP_BIT(KP_VM_FAULT_CS) | \
                       KP_BIT(KP_APFS_ROOT_SNAPSHOT) | KP_BIT(KP_GET_TASK_ALLOW) | KP_BIT(KP_LWVM_RW) | KP_BIT(KP_VM_MAP_ENTER) | \
-                      KP_BIT(KP_DOUNMOUNT_VNODE_RELE) | KP_BIT(KP_NOSUID) | KP_BIT(KP_APFS_SEALED_LIVEFS))
+                      KP_BIT(KP_DOUNMOUNT_VNODE_RELE) | KP_BIT(KP_NOSUID) | KP_BIT(KP_APFS_SEALED_LIVEFS) | \
+                      KP_BIT(KP_CSOPS))
 
 static void kp_begin(enum kp_id id) { kp.active=id;kp.active_first_edit=kp.count; }
 static void kp_absent(const char *reason) {

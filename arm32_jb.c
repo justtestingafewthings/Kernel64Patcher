@@ -1334,6 +1334,60 @@ static int wj_setuid(struct wk_image *im) {
     return wk_add(im,"exec MNT_NOSUID setuid strip",site,w?wide:narrow,w?4:2);
 }
 
+/* Thumb panic guard: the block that loads the panic string starts after the
+ * previous call, branch or return; every conditional branch into it becomes a
+ * NOP, and a conditional skip right before it becomes unconditional. Returns
+ * the number of guarded blocks. */
+static int wj_panic_guard(struct wk_image *im,const char *needle,const char *name) {
+    size_t s=wk_string(im,needle,1),ref;
+    if(s==SIZE_MAX) return 0;
+    struct wk_refs refs=wk_refs_to(im,wk_va(im,s));
+    if(refs.overflow || !refs.count) return kp_unsupported("No unique reference to the panic string");
+    int blocks=0;
+    for(size_t r=0;r<refs.count;r++) {
+        ref=refs.positions[r];
+        struct wk_range code=wk_code(im,ref);
+        size_t block=ref;
+        while(block>code.start+2 && ref-block<0x40) {
+            size_t prev=block-2;int kind;
+            if(block>=code.start+4 && wk_width(im,block-4)==4) prev=block-4;
+            wk_branch(im,prev,&kind);
+            uint16_t h=wk_u16(im,prev);
+            if(kind || (h&0xff00)==0xbd00 || h==0x4770 || (h==0xe8bd)) break;
+            block=prev;
+        }
+        int edges=0;
+        size_t lo=block>code.start+0x100000?block-0x100000:code.start,hi=block+0x100000<code.end?block+0x100000:code.end;
+        for(size_t q=lo;q+4<=hi;q+=2) {
+            int kind;size_t t=wk_branch(im,q,&kind);
+            if(kind!=1 || t!=block) continue;
+            static const unsigned char nop[2]={0x00,0xbf},nopw[4]={0xaf,0xf3,0x00,0x80};
+            int w=wk_width(im,q)==4;
+            if(wk_add(im,name,q,w?nopw:nop,w?4:2)) return -1;
+            edges++;
+        }
+        if(!edges) {
+            size_t prev=wk_width(im,block-4)==4?block-4:block-2;int kind;
+            size_t t=wk_branch(im,prev,&kind);
+            if(kind==1 && t!=SIZE_MAX && t>ref) {
+                if((wk_width(im,prev)==2?wk_b(im,name,prev,t):wj_bw(im,name,prev,t))) return -1;
+                edges++;
+            }
+            /* A previous run's NOP of the branch into the block: right after the
+             * flag test (`lsls` or `tst`) shortly before it. */
+            else for(size_t q=block-0x20;q<block && !edges;q+=2) {
+                uint16_t t2=wk_u16(im,q-2);
+                if(wk_u16(im,q)==0xbf00 && (((t2&0xf800)==0 && (t2>>6)&31) || (t2&0xffc0)==0x4200)) {
+                    if(wk_add(im,name,q,im->b+q,2)) return -1;
+                    edges++;
+                }
+            }
+        }
+        if(!edges) return kp_unsupported("No validated branch into the panic block");
+        blocks++;
+    }
+    return blocks;
+}
 /* Low-register `mov rD,rM` (16-bit), or 16 if w is not one. */
 static unsigned wj_mov_lo(uint16_t w,unsigned *m) {
     if((w&0xff00)!=0x4600) return 16;
@@ -1449,9 +1503,13 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_VM_FAULT_CS:return wj_vm_fault_cs(im);
     case KP_SETUID:return wj_setuid(im);
     case KP_DOUNMOUNT_VNODE_RELE:return wj_dounmount_vnode_rele(im);
-    case KP_APFS_SEALED_LIVEFS:
-        if(memmem(im->b,im->len,"root volume seal is broken",26)) return kp_unsupported("ARM32 sealed-volume panics have no finder");
-        kp_absent("This kernel has no sealed system volume");return 0;
+    case KP_APFS_SEALED_LIVEFS: {
+        /* watchOS 7-8 have only the broken-seal panic; the live-fs one came with iOS 15. */
+        if(!memmem(im->b,im->len,"\"root volume seal is broken",27)) { kp_absent("This kernel has no sealed system volume");return 0; }
+        int n=wj_panic_guard(im,"\"root volume seal is broken","APFS root seal broken panic");
+        if(n<0) return -1;
+        return n?0:kp_unsupported("No validated APFS broken-seal panic");
+    }
     case KP_PERSONA:kp_absent("ARM32 kernels predate the root persona check");return 0;
     case KP_PROTOBOX:
         if(memmem(im->b,im->len,"(apply-protobox)",16)) return kp_unsupported("ARM32 protobox has no finder");

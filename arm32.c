@@ -792,9 +792,40 @@ static int wk_failure(struct wk_image *im,const char *anchor,const char *name,in
 #include "nor_read.c"
 #include "arm32_jb.c"
 
+/* watchOS 8: after the table lookup, `rD = (proc == kernproc)` is built with
+ * clz/lsrs #5, and a set KernelOnly bit (`lsls #29; bmi`) returns rD. */
 static int wk_nvram_modern(struct wk_image *im,const struct nv_table *t) {
-    (void)im;(void)t;
-    return kp_unsupported("The iOS 15+ NVRAM permission layout has no ARM32 KernelOnly gate finder");
+    struct wk_refs refs=wk_refs_to(im,wk_va(im,t->start));
+    if(refs.overflow || !refs.count) return kp_unsupported("No reference to the NVRAM variable table");
+    size_t selected=SIZE_MAX;
+    for(size_t r=0;r<refs.count;r++) {
+        struct wk_range code=wk_code(im,refs.positions[r]);
+        size_t end=refs.positions[r]+0x2000<code.end?refs.positions[r]+0x2000:code.end;
+        for(size_t p=refs.positions[r];p+12<=end;p+=2) {
+            uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2),s=wk_u16(im,p+4);
+            unsigned zero=(b>>8)&15,d=(s&0xf8ff)==0x2001?(s>>8)&7:s&7;
+            if((a&0xfff0)!=0xfab0 || (b&0xf0f0)!=0xf080 || zero>7) continue;
+            if(s!=(0x0940|zero<<3|d) && s!=(0x2001|d<<8)) continue;
+            for(size_t q=p+6;q<p+20;q+=wk_width(im,q)) {
+                uint16_t x=wk_u16(im,q),y=wk_u16(im,q+2);
+                if((x&0xffc0)!=0x0740 && !(x==0xea5f && (y&0x70f0)==0x7040)) continue;
+                size_t m=q+wk_width(im,q);int kind;
+                if(wk_u16(im,m)>>12!=0xd && wk_width(im,m)==2) m+=2; /* an interleaved store */
+                size_t to=wk_branch(im,m,&kind);
+                uint16_t c=wk_u16(im,m);
+                unsigned cond=wk_width(im,m)==2?(c>>8)&15:(c>>6)&15;
+                if(kind!=1 || cond!=4 || to==SIZE_MAX) break;
+                uint16_t ret=wk_u16(im,to);
+                if(ret!=(0x4600|d<<3) && ret!=(uint16_t)(d<<3)) break;
+                if(selected!=SIZE_MAX && selected!=p+4) return kp_unsupported("Ambiguous NVRAM KernelOnly gate");
+                selected=p+4;break;
+            }
+        }
+    }
+    if(selected==SIZE_MAX) return kp_unsupported("NVRAM KernelOnly result and return path were not found");
+    uint16_t lsrs=wk_u16(im,selected),one=(lsrs&0xf8ff)==0x2001?lsrs:0x2001|(lsrs&7)<<8;
+    unsigned char bytes[2]={(unsigned char)one,(unsigned char)(one>>8)};
+    return wk_add(im,"Allow NVRAM KernelOnly access",selected,bytes,2);
 }
 static int wk_nvram(struct wk_image *im) {
     struct nv_image *nv=calloc(1,sizeof(*nv));

@@ -1323,6 +1323,41 @@ static int dj_platform_binary(struct kd_ctx *c) {
     return 0;
 }
 
+/* exec_check_permissions: `if ((vp->v_mount->mnt_flag & MNT_NOSUID) ||
+ * (p->p_lflag & P_LTRACED)) vap->va_mode &= ~(VSUID|VSGID);` compiles to
+ * `ldrb wF,[mnt,#flag]; tbnz wF,#3,strip`, a second `tbnz` to the same block, and
+ * `and wM,wM,#~0xc00` there. The MNT_NOSUID test becomes `tbnz wzr` (never taken),
+ * so setuid/setgid binaries keep their ids on nosuid mounts; traced ones still lose them. */
+static int dj_setuid(struct kd_ctx *c) {
+    size_t site=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t q=(r->off+7)&~(size_t)3;q+0x30<=r->off+r->size;q+=4) {
+            uint32_t w=kd_word(c,q);int loaded=(w&31)==31;
+            for(size_t s=q-12;s<q && !loaded;s+=4) loaded=(kd_word(c,s)&0xffc0001f)==(0x39400000|(w&31));
+            if((w&0xfff80000)!=0x37180000 || !loaded) continue;
+            size_t t=kd_branch(c,q),strip=KD_NONE;
+            if(t==KD_NONE || t<=q || t-q>0x30) continue;
+            for(size_t s=t;s<t+12;s+=4) {
+                uint32_t a=kd_word(c,s);
+                if(((a&0xfffffc00)==0x12147400 && (a&31)==((a>>5)&31)) || (a&0xffffffe0)==0x529e7fe0) strip=s; /* or `mov wK,#0xf3ff` */
+            }
+            int traced=0;
+            /* P_LTRACED: `tbnz` to the strip, or `tbz` past it falling into it. */
+            for(size_t s=q+4;s<q+20;s+=4) {
+                uint32_t a=kd_word(c,s);
+                traced|=((a&0x7f000000)==0x37000000 && kd_branch(c,s)==t) || ((a&0x7f000000)==0x36000000 && s+4==t);
+            }
+            if(strip==KD_NONE || !traced) continue;
+            if(site!=KD_NONE) return kp_unsupported("Ambiguous exec MNT_NOSUID setuid strip");
+            site=q;
+        }
+    }
+    if(site==KD_NONE) return kp_unsupported("No validated exec MNT_NOSUID setuid strip");
+    return kd_add_word(c,site,kd_word(c,site)|31,"exec MNT_NOSUID setuid strip");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -1339,6 +1374,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_PROTOBOX:return dj_protobox(c);
     case KP_PERSONA:return dj_persona(c);
     case KP_PLATFORM_BINARY:return dj_platform_binary(c);
+    case KP_SETUID:return dj_setuid(c);
     case KP_VM_MAP_ENTER: {
         /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
         int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");

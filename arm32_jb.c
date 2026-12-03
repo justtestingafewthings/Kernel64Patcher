@@ -1189,6 +1189,41 @@ static int wj_vm_fault_cs(struct wk_image *im) {
     return 0;
 }
 
+/* exec_check_permissions: a MNT_NOSUID test (`tst rF,#8` or `lsls rF,#28`), a
+ * P_LTRACED test, then `bic rM,rM,#(VSUID|VSGID)` on va_mode. The MNT_NOSUID
+ * test becomes `cmp rF,rF`, which reads as "bit clear". */
+static int wj_setuid(struct wk_image *im) {
+    size_t site=SIZE_MAX;
+    if(im->xnu<1228) { kp_absent("iPhone OS 1 predates this exec path");return 0; }
+    for(size_t m=0;m<im->nmodules && m<1;m++) {
+        struct wk_range code=im->modules[m].text;
+        for(size_t p=code.start+0x40;p+4<=code.end;p+=2) {
+            uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+            if((a&0xfbe0)!=0xf020 || (b&0x8000) || wj_mimm(a,b)!=0xc00) continue;
+            size_t test=SIZE_MAX;int other=0;
+            for(size_t q=p-0x30;q<p;q+=2) {
+                if(wj_flag_test(im,q,3)<16) { test=q;other=0; }
+                else if(test!=SIZE_MAX && (wk_u16(im,q)&0xfbf0)==0xf010 && (wk_u16(im,q+2)&0x8f00)==0x0f00) other=1;
+                else if(test!=SIZE_MAX && (wk_u16(im,q)&0xf800)==0 && ((wk_u16(im,q)>>6)&31)) other=1; /* lsls */
+            }
+            if(test==SIZE_MAX || !other) continue;
+            /* The test branches to the strip block (`ldrh; bic`), or opens an IT
+             * block for the P_LTRACED test in front of it. */
+            size_t n=test+wk_width(im,test);int kind;size_t t=wk_branch(im,n,&kind);
+            uint16_t h=wk_u16(im,n);
+            if(!(kind==1 && t<=p && p-t<=8) && !((h&0xff00)==0xbf00 && (h&15))) continue;
+            if(site!=SIZE_MAX && site!=test) return kp_unsupported("Ambiguous exec MNT_NOSUID setuid strip");
+            site=test;
+        }
+    }
+    if(site==SIZE_MAX) return kp_unsupported("No validated exec MNT_NOSUID setuid strip");
+    unsigned r=wj_flag_test(im,site,3);
+    unsigned char wide[4]={(unsigned char)(0xb0|r),0xeb,(unsigned char)r,0x0f},narrow[2]={(unsigned char)(0x80|r<<3|r),0x42};
+    int w=wk_width(im,site)==4;
+    if(!w && r>7) return kp_unsupported("MNT_NOSUID test register is not a low register");
+    return wk_add(im,"exec MNT_NOSUID setuid strip",site,w?wide:narrow,w?4:2);
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
@@ -1200,6 +1235,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_NOSUID:return wj_nosuid(im);
     case KP_CSOPS:return wj_csops(im);
     case KP_VM_FAULT_CS:return wj_vm_fault_cs(im);
+    case KP_SETUID:return wj_setuid(im);
     case KP_PERSONA:kp_absent("ARM32 kernels predate the root persona check");return 0;
     case KP_PROTOBOX:
         if(memmem(im->b,im->len,"(apply-protobox)",16)) return kp_unsupported("ARM32 protobox has no finder");

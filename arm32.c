@@ -792,6 +792,10 @@ static int wk_failure(struct wk_image *im,const char *anchor,const char *name,in
 #include "nor_read.c"
 #include "arm32_jb.c"
 
+static int wk_nvram_modern(struct wk_image *im,const struct nv_table *t) {
+    (void)im;(void)t;
+    return kp_unsupported("The iOS 15+ NVRAM permission layout has no ARM32 KernelOnly gate finder");
+}
 static int wk_nvram(struct wk_image *im) {
     struct nv_image *nv=calloc(1,sizeof(*nv));
     if(!nv) return -1;
@@ -810,6 +814,8 @@ static int wk_nvram(struct wk_image *im) {
     struct nv_table table;
     int rc=nv_find(nv,0,&table);
     if(!rc) rc=nv_legacy(nv,&table);
+    else if(!nv_find(nv,1,&table)) rc=wk_nvram_modern(im,&table);
+    else fprintf(stderr,"Cannot validate a unique NVRAM variable table.\n");
     free(nv);return rc;
 }
 

@@ -17,7 +17,8 @@ static int nv_returns(const struct kd_ctx *c,size_t p,unsigned result) {
         } else if((w&0xffc00000)==0xa9400000 || (w&0xffc00000)==0xa8c00000) {
             aliases&=~((UINT32_C(1)<<rd)|(UINT32_C(1)<<((w>>10)&31)));
         } else if((w&0xffc00000)==0xf9400000 || (w&0x9f000000)==0x90000000 ||
-                  (w&0xff000000)==0x91000000) aliases&=~(UINT32_C(1)<<rd);
+                  (w&0xff000000)==0x91000000 || (w&0xff000000)==0x58000000) aliases&=~(UINT32_C(1)<<rd);
+        else if(w==0xd503201f) continue;
         else if((w&0xffe0fc1f)!=0xeb00001f) return 0;
     }
     return 0;
@@ -67,7 +68,10 @@ static int kd_nvram(struct kd_ctx *c) {
             !r->executable && !strncmp(r->name,"__DATA",6)};
     }
     struct nv_table table;
+    /* The layout changed during iOS 14 on some devices; try the other one too. */
     int bits=c->xnu>=8019,rc=nv_find(im,bits,&table);
-    if(!rc) rc=bits?nv_modern(c,&table):nv_legacy(im,&table);
+    if(rc) rc=nv_find(im,bits=!bits,&table);
+    if(rc) fprintf(stderr,"Cannot validate a unique NVRAM variable table.\n");
+    else rc=bits?nv_modern(c,&table):nv_legacy(im,&table);
     free(im);return rc;
 }

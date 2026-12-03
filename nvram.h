@@ -66,7 +66,8 @@ static int nv_validate(const struct nv_image *im,size_t start,size_t stride,int 
         size_t p=start+n*stride;
         if(!nv_data(im,p,stride)) return 0;
         const char *name=nv_name(im,p);
-        size_t field=p+im->pointer_size;
+        /* The iOS 15+ layout keeps a u64 permission word, 8-byte aligned even after a 4-byte name pointer. */
+        size_t field=p+(bits?8:im->pointer_size);
         if(!nv_raw_pointer(im,p)) {
             if(n<8) return 0;
             if(bits) {
@@ -111,7 +112,6 @@ static int nv_find(const struct nv_image *im,int bits,struct nv_table *out) {
             }
         }
     }
-    if(!found) fprintf(stderr,"Cannot validate a unique NVRAM variable table.\n");
     return found?0:-1;
 }
 static int nv_legacy(struct nv_image *im,const struct nv_table *t) {

@@ -459,8 +459,9 @@ static int wk_fairplay(struct wk_image *im) {
     const char anchor[]="fairplay returned 0x%08x\n";
     size_t text=wk_string(im,anchor,0);
     if(text==SIZE_MAX) {
-        /* From iOS 4 FairPlayIOKit only decrypts; AMFI owns executable validation. */
-        if(im->xnu>=1504) {
+        /* From iPhone OS 2 FairPlay is a text crypter that only decrypts; code
+         * signing owns executable validation. */
+        if(im->xnu>=1504 || memmem(im->b,im->len,"AppleFairplayTextCrypter",24)) {
             kp_absent("This kernel's FairPlay has no executable-validation rejection path");return 0;
         }
         if(memmem(im->b,im->len,"FairPlayIOKit",13))

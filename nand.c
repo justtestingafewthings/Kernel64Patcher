@@ -559,7 +559,8 @@ static int np_ppn_preserve(struct wk_image *im) {
     static const char name[]="nand-enable-reformat";
     unsigned strings=0;
     for(size_t p=1;p+sizeof name<=im->len;p++) {
-        if(memcmp(im->b+p,name,sizeof name) || im->b[p-1]) continue;
+        /* A previous run renamed it to "Xand-enable-reformat". */
+        if((im->b[p]!='n' && im->b[p]!='X') || memcmp(im->b+p+1,name+1,sizeof name-1) || im->b[p-1]) continue;
         struct wk_refs refs=wk_refs_to(im,wk_va(im,p));
         if(refs.overflow || !refs.count)
             return kp_unsupported("PPN nand-enable-reformat name has unresolved references");

@@ -1145,6 +1145,9 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_LWVM_RW:return wj_lwvm_rw(im);
     case KP_NOSUID:return wj_nosuid(im);
     case KP_CSOPS:return wj_csops(im);
+    case KP_PROTOBOX:
+        if(memmem(im->b,im->len,"(apply-protobox)",16)) return kp_unsupported("ARM32 protobox has no finder");
+        kp_absent("This kernel has no Sandbox protobox");return 0;
     case KP_VM_MAP_ENTER:return wj_vm_map_wx(im,KP_VM_MAP_ENTER);
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(im->b,im->len,im->xnu,wj_va64,im);
     case KP_TFP_ANYONE:return wj_policy_pair(im,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");

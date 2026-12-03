@@ -1129,6 +1129,42 @@ static int dj_csops(struct kd_ctx *c) {
     return 0;
 }
 
+/* Sandbox's syscall-filter setter tail-calls proc_set_syscall_filter_mask(p,
+ * which, mask, masklen[which]): `adrp x8; add x8; ldr x8,[x8,wW,xtw #3];
+ * ldr w3,[x8]; mov x0,xP; mov x1,xW; mov x2,xM; ...; b`. A NULL mask means
+ * no filter for that syscall class, so `mov x2,xM` becomes `mov x2,xzr`. */
+static int dj_protobox(struct kd_ctx *c) {
+    if(!memmem(c->buf,c->len,"(apply-protobox)",16)) { kp_absent("This kernel has no Sandbox protobox");return 0; }
+    size_t site=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+3)&~(size_t)3;p+0x30<=r->off+r->size;p+=4) {
+            uint32_t l=kd_word(c,p+8);
+            if((kd_word(c,p)&0x9f00001f)!=0x90000008 || (kd_word(c,p+4)&0xffc003ff)!=0x91000108 ||
+               (l&0xffe01fff)!=0xf8601908 || ((l>>13)&3)!=2 || kd_word(c,p+12)!=0xb9400103) continue;
+            uint32_t x0=kd_word(c,p+16),x1=kd_word(c,p+20),x2=kd_word(c,p+24);
+            if((x0&0xffe0ffff)!=0xaa0003e0 || x1!=(0xaa0003e1|((l>>16)&31)<<16) || (x2&0xffe0ffff)!=0xaa0003e2) continue;
+            int tail=0;
+            /* Epilogue, then an arm64e `autibsp; eor x16,x30,x30,lsl#1; tbz x16,#62; brk` LR check. */
+            for(size_t q=p+28;q<p+64 && !tail;q+=4) {
+                uint32_t w=kd_word(c,q);
+                if(da_b(w)) tail=1;
+                else if((w&0xffc00000)!=0xa9400000 && (w&0xffc00000)!=0xa8c00000 && (w&0xff0003ff)!=0x910003ff &&
+                        w!=0xd50323ff && w!=0xca1e07d0 && (w&0xffffe01f)!=0xb6f00010 && (w&0xffe0001f)!=0xd4200000) break;
+            }
+            if(!tail) continue;
+            if(site!=KD_NONE) return kp_unsupported("Ambiguous Sandbox syscall-filter setter");
+            site=p+24;
+        }
+    }
+    if(site==KD_NONE) {
+        if(c->xnu<8792) { kp_absent("Protobox installs no syscall filter mask before iOS 16");return 0; }
+        return kp_unsupported("No validated Sandbox syscall-filter setter");
+    }
+    return kd_add_word(c,site,0xaa1f03e2,"Sandbox syscall filter mask");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -1142,6 +1178,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_NOSUID:return dj_nosuid(c);
     case KP_APFS_SEALED_LIVEFS:return dj_apfs_sealed_livefs(c);
     case KP_CSOPS:return dj_csops(c);
+    case KP_PROTOBOX:return dj_protobox(c);
     case KP_VM_MAP_ENTER: {
         /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
         int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");

@@ -359,33 +359,43 @@ static int nor_early_bridge(const struct wk_image *im) {
         failed=kp_add(flash_slot,wk_va(im,flash_slot),pointer,4,"Flash Boot Block read method",1);
     }
     if(!failed && image2 && im->xnu==933) {
-        /* The 1.0 Image2 writer checks both the 8900 header MAC and the
+        /* The 1.x Image2 writer checks both the 8900 header MAC and the
          * payload signature before parsing the plaintext 2gmI image.
          * Permit a synthetic wrapper while retaining its length checks and
-         * the inner Image2 parser. Both sites must match this exact build. */
-        static const unsigned char header_mac_check[]={
-            0x98,0x00,0x98,0xe5, /* ldr r0,[r8,#0x98] */
-            0x00,0x00,0x50,0xe3, /* cmp r0,#0 */
-            0x00,0x50,0xa0,0x01, /* moveq r5,r0 */
-            0x27,0x00,0x00,0x0a  /* beq verified wrapper shape */
+         * the inner Image2 parser. Both sites must match a known build. */
+        static const struct {
+            unsigned char header[16],check[16];uint32_t result;
+        } builds[]={
+            /* 1.0: ldr r0,[r8,#0x98]; cmp r0,#0; moveq r5,r0; beq shape. The
+             * result is `mov r4,r0` after `blx ip`; it becomes mov r4,#0. */
+            {{0x98,0x00,0x98,0xe5,0x00,0x00,0x50,0xe3,0x00,0x50,0xa0,0x01,0x27,0x00,0x00,0x0a},
+             {0x3c,0xff,0x2f,0xe1,0x00,0x40,0xa0,0xe1,0x03,0x00,0x00,0xea,0x00,0x00,0x5b,0xe3},
+             0xe3a04000u},
+            /* 1.1.4: ldr r0,[r6,#0x98]; moveq fp,r0. The result is stored with
+             * `str r0,[sp,#0x24]`; the forced header path leaves fp zero, so
+             * it stores fp instead. */
+            {{0x98,0x00,0x96,0xe5,0x00,0x00,0x50,0xe3,0x00,0xb0,0xa0,0x01,0x28,0x00,0x00,0x0a},
+             {0x3c,0xff,0x2f,0xe1,0x24,0x00,0x8d,0xe5,0x05,0x00,0x00,0xea,0x00,0x00,0x55,0xe3},
+             0xe58db024u}
         };
-        static const unsigned char signed_payload_check[]={
-            0x3c,0xff,0x2f,0xe1, /* blx ip: authenticate payload */
-            0x00,0x40,0xa0,0xe1, /* mov r4,r0: save result */
-            0x03,0x00,0x00,0xea, /* b cleanup */
-            0x00,0x00,0x5b,0xe3  /* cmp fp,#0 */
-        };
-        size_t header=nor_code_pattern(im,module.text,header_mac_check,
-                                       sizeof header_mac_check);
-        size_t check=nor_code_pattern(im,module.text,signed_payload_check,
-                                      sizeof signed_payload_check);
+        size_t header=SIZE_MAX,check=SIZE_MAX,build=0;
+        for(size_t n=0;n<sizeof builds/sizeof *builds && header==SIZE_MAX;n++)
+            for(int done=0;done<2 && (header==SIZE_MAX || check==SIZE_MAX);done++) {
+                unsigned char h[16],c[16];
+                memcpy(h,builds[n].header,16);memcpy(c,builds[n].check,16);
+                if(done) { nor_u32(h,0xe3a00000u);nor_u32(c+4,builds[n].result); }
+                header=nor_code_pattern(im,module.text,h,16);
+                check=nor_code_pattern(im,module.text,c,16);
+                if(header==SIZE_MAX || check==SIZE_MAX) header=check=SIZE_MAX;
+                else build=n;
+            }
         if(header==SIZE_MAX || check==SIZE_MAX)
             failed=kp_unsupported("Image2 authentication sites were not uniquely identified");
         else {
             unsigned char accept[4];nor_u32(accept,0xe3a00000u); /* mov r0,#0 */
             failed=kp_add(header,wk_va(im,header),accept,sizeof accept,
                           "Image2 ramdisk wrapper MAC override",0);
-            nor_u32(accept,0xe3a04000u); /* mov r4,#0 */
+            nor_u32(accept,builds[build].result);
             if(!failed)
                 failed=kp_add(check+4,wk_va(im,check+4),accept,sizeof accept,
                               "Image2 ramdisk payload signature override",0);

@@ -35,7 +35,7 @@ Flags can be combined:
 - `--fairplay-validation`: Bypass the validated legacy FairPlay executable-validation path.
 - `--vm-map-protection`: Keep execute permission on write+execute `mprotect`/`mach_vm_protect` requests. This patches the W^X execute strip in `vm_map_protect`, and in `vm_map_enter` where it is reached or inlined. ARM64 (iOS 7+ and tvOS) also clears `map_disallow_new_exec`. ARM32 support covers iPhone OS 2.0 to iOS 10 and watchOS 1–8, except watchOS 4. Earlier kernels have no strip. On iPhone OS 2.0, Pwnage's `vm_map_enter` patch bytes are kept.
 - `--vm-map-enter`: Keep execute permission on new writable mappings: the W^X execute strip in `vm_map_enter`, reached from `mach_vm_allocate`, `mach_vm_map` or `mmap` (iPhone OS 2.0+, watchOS 1+, ARM64 iOS 7+ and tvOS).
-- `--vm-fault-cs`: Take `vm_fault_enter`'s code-signing bypass path for every page (ARM64 iOS 12+ and tvOS). On ARM64 iOS 7–11, tvOS 11, ARM32 iOS 5–10 and watchOS 1–7, the `cs_invalid_page` CS_KILL and CS_HARD tests are disabled instead, so invalid pages are neither rejected nor fatal. ARM32 iOS 2–4 and watchOS 8 are unsupported.
+- `--vm-fault-cs`: Take `vm_fault_enter`'s code-signing bypass path for every page (ARM64 iOS 12+ and tvOS). On ARM64 iOS 7–11, tvOS 11, ARM32 iPhone OS 2 to iOS 10 and watchOS 1–8, the `cs_invalid_page` CS_KILL and CS_HARD tests are disabled instead, so invalid pages are neither rejected nor fatal.
 - `--amfi-vnode-validation`: Bypass the validated legacy AMFI vnode-signature checks.
 - `--legacy-cs-validation`: Bypass the validated legacy code-signature result path.
 - `--nvram-kernel-only`: Permit reads and writes of kernel-only NVRAM variables.
@@ -44,7 +44,7 @@ Flags can be combined:
 - `--task-conversion-eval`: Let any caller convert the kernel task port. This patches every inlined `task_conversion_eval` (iOS 10.3+, watchOS 3.2+).
 - `--convert-port-to-map`: Stop the "userspace has control access to a kernel map" panic, so a kernel task port can resolve the kernel map (iOS 14+, watchOS 7+).
 - `--rootfs-remount`: Allow union mounts and a read/write mount of `/` in `__mac_mount`. Not needed before iOS 7 or on watchOS 1.0, whose kernels do not reject it.
-- `--dounmount-vnode-rele`: Keep `dounmount`'s reference on the covered vnode, so mounting over and then unmounting `/` (for example a tmpfs or bind-mount overlay) does not panic (ARM64 iOS 9.3+ and tvOS).
+- `--dounmount-vnode-rele`: Keep `dounmount`'s reference on the covered vnode, so mounting over and then unmounting `/` (for example a tmpfs or bind-mount overlay) does not panic (ARM64 iOS 7+ and tvOS, ARM32 iPhone OS 2 to iOS 10, watchOS 1–8).
 - `--nosuid`: Stop `mount_common` from forcing `MNT_NOSUID` on every mount, so setuid binaries work on remounted volumes (iOS/tvOS 11+, watchOS 5+; earlier kernels do not force it).
 - `--sandbox`: Make the Sandbox (Seatbelt) file, mount, process and IOKit check hooks return 0. Label and execve-transition hooks keep containers intact. Hook slots come from xnu's ABI-stable `mac_policy_ops`; chained and PAC pointer metadata is preserved.
 - `--apfs-root-snapshot`: Boot the APFS live filesystem instead of the `com.apple.os.update-` snapshot (iOS/tvOS 11-14, watchOS 4-7). Not applicable on sealed-system-volume kernels.
@@ -55,7 +55,7 @@ Flags can be combined:
 - `--protobox`: Stop Sandbox protobox from filtering syscalls. Sandbox's setter passes a NULL mask to `proc_set_syscall_filter_mask`, which means no filter, for Unix syscalls, Mach traps and kernel-object calls (iOS 15.7+, tvOS 26; the filter is unused before iOS 16 and absent before iOS 15).
 - `--persona`: Let non-root callers `posix_spawn` with a persona whose uid or gid is 0. Both checks in `spawn_validate_persona` become NOPs (iOS 17.6+, tvOS 26; not in `-j`).
 - `--platform-binary`: Mark every executed process as a platform binary. Each return of AMFI's `cred_label_update_execve` hook branches to a small stub, placed in the zero padding at the end of the kernel's executable text, that ORs `CS_PLATFORM_BINARY` into `*csflags` and returns with the original `ret`/`retab` (ARM64 iOS 9.3+ and tvOS; not in `-j`).
-- `--setuid`: Honour setuid/setgid bits at exec on every mount. `exec_check_permissions` no longer clears them for `MNT_NOSUID` mounts; traced processes still lose them (ARM64 iOS 7+ and tvOS, ARM32 iOS 4 and 7–10, watchOS 1–8; not in `-j`).
+- `--setuid`: Honour setuid/setgid bits at exec on every mount. `exec_check_permissions` no longer clears them for `MNT_NOSUID` mounts; traced processes still lose them (ARM64 iOS 7+ and tvOS, ARM32 iPhone OS 2 to iOS 10, watchOS 1–8; not in `-j`).
 - `--tfp-anyone`: Let any process get any task port: the AMFI and Sandbox `proc_check_get_task*` / `expose_task` hooks return 0. AMFI's hook functions are found from its `mac_policy_ops` initialisation code.
 - `--get-task-allow`: Let any process debug any process: the AMFI and Sandbox `proc_check_debug` hooks return 0.
 - `--lwvm-rw`: Point LightweightVolumeManager's `PE_i_can_has_kernel_configuration` import at a return-all-ones gadget, so the system partition stays writable (iOS 9.3.2+, watchOS 2.2+). Needs the kernel symbol.

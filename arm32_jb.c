@@ -1298,21 +1298,30 @@ static int wj_setuid(struct wk_image *im) {
         struct wk_range code=im->modules[m].text;
         for(size_t p=code.start+0x40;p+4<=code.end;p+=2) {
             uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
-            /* `bic rD,rS,#0xc00`, or `movw rK,#0xf3ff` for a following `ands`. */
+            /* `bic rD,rS,#0xc00`, `movw rK,#0xf3ff` or (Thumb-1) a literal 0xfffff3ff
+             * load, for a following `ands`. */
             int bic=(a&0xfbe0)==0xf020 && !(b&0x8000) && wj_mimm(a,b)==0xc00;
-            if(!bic && !(a==0xf24f && (b&0xf0ff)==0x30ff)) continue;
+            int lit=0;
+            if((a&0xf800)==0x4800 && (b&0xffc7)==(0x4000|((a>>8)&7))) {
+                size_t q=wk_off(im,((wk_va(im,p)+4)&~3u)+(a&255u)*4);
+                lit=q!=SIZE_MAX && im->len-q>=4 && (read_le32(im->b+q)|0xffff0000u)==0xfffff3ffu;
+            }
+            if(!bic && !lit && !(a==0xf24f && (b&0xf0ff)==0x30ff)) continue;
             size_t test=SIZE_MAX;int other=0;
             for(size_t q=p-0x30;q<p;q+=2) {
                 if(wj_flag_test(im,q,3)<16) { test=q;other=0; }
                 else if(test!=SIZE_MAX && (wk_u16(im,q)&0xfbf0)==0xf010 && (wk_u16(im,q+2)&0x8f00)==0x0f00) other=1;
                 else if(test!=SIZE_MAX && (wk_u16(im,q)&0xf800)==0 && ((wk_u16(im,q)>>6)&31)) other=1; /* lsls */
+                else if(test!=SIZE_MAX && (wk_u16(im,q)&0xffc0)==0x4200) other=1; /* tst rN,rM */
             }
-            if(test==SIZE_MAX || !other) continue;
+            if(test==SIZE_MAX) continue;
             /* The test branches to the strip block (`ldrh; bic`), or opens an IT
-             * block for the P_LTRACED test in front of it. */
+             * block for the P_LTRACED test in front of it; iOS 3 tests MNT_NOSUID
+             * alone and branches over a strip right behind the branch. */
             size_t n=test+wk_width(im,test);int kind;size_t t=wk_branch(im,n,&kind);
             uint16_t h=wk_u16(im,n);
-            if(!(kind==1 && t<=p && p-t<=8) && !((h&0xff00)==0xbf00 && (h&15))) continue;
+            int over=kind==1 && t>p && p>=n+wk_width(im,n) && p-(n+wk_width(im,n))<=8;
+            if(!over && (!other || (!(kind==1 && t<=p && p-t<=8) && !((h&0xff00)==0xbf00 && (h&15))))) continue;
             if(site!=SIZE_MAX && site!=test) return kp_unsupported("Ambiguous exec MNT_NOSUID setuid strip");
             site=test;
         }

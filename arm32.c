@@ -525,6 +525,24 @@ static int wk_amfi_vnode_validation(struct wk_image *im) {
             patched[patches++]=p;
         }
     }
+    if(!originals && !patches && im->xnu==1357) {
+        /* Other iPhone OS 3 builds: Thumb-2 `movs r2,#19; ldr r3,=memcmp; blx r3;
+         * cbz r0,found; movs r4,#0; mov r0,r4` after the 20-byte length check. */
+        size_t site=SIZE_MAX;
+        for(size_t p=im->prelink.start+0x20;p+12<=im->prelink.end;p+=2) {
+            const unsigned char *b=im->b+p;
+            if(memcmp(b,"\x13\x22",2) || b[3]!=0x4b || memcmp(b+4,"\x98\x47\x00\xb1",4) ||
+               (b[8]!=0 && b[8]!=1) || memcmp(b+9,"\x24\x20\x46",3)) continue;
+            int length=0;
+            for(size_t q=p-0x20;q<p;q+=2) if(im->b[q]==0x14 && (im->b[q+1]&0xf8)==0x28) length=1;
+            if(!length) continue;
+            if(site!=SIZE_MAX) return kp_unsupported("AMFI vnode-validation signature is ambiguous");
+            site=p+8;
+        }
+        if(site==SIZE_MAX) return kp_unsupported("AMFI vnode-validation signatures are missing or partially patched");
+        static const unsigned char found[2]={1,0x24};
+        return kp_add(site,wk_va(im,site),found,2,"AMFI vnode validation #1",0);
+    }
     if(!((originals==expected && !patches) || (patches==expected && !originals)))
         return kp_unsupported("AMFI vnode-validation signatures are missing or partially patched");
     const size_t *sites=originals?original:patched;

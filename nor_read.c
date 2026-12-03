@@ -716,6 +716,28 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
             if(hook!=SIZE_MAX) return kp_unsupported("Ambiguous NOR externalMethod dispatcher");
             hook=p+6;original=p+10;default_path=to;fifth_generation=1;
         }
+    /* A previous run replaced the default-path branch with `b.w` to its stub,
+     * which starts `bhi; b.w <tbb>`. Rebuild the payload at that cave; it must
+     * match byte for byte. */
+    size_t rerun_cave=SIZE_MAX,rerun_epilogue=SIZE_MAX;
+    for(int gen=0;gen<2 && hook==SIZE_MAX;gen++)
+        for(size_t p=module.text.start;p+18<=module.text.end;p+=2) {
+            size_t at=p+(gen?6:2),table=p+(gen?12:6),back=p+(gen?10:6);
+            if(wk_u16(im,p)!=0x2903 || wk_u16(im,table)!=0xe8df || wk_u16(im,table+2)!=0xf001 ||
+               (gen && wk_u16(im,p+10)!=0x4604) || wk_width(im,at)!=4) continue;
+            int kind=0;size_t to=wk_branch(im,at,&kind);
+            if(kind!=2 || to==SIZE_MAX || wk_u16(im,to)!=0xd801 ||
+               wk_branch(im,to+2,&kind)!=back || kind!=2) continue;
+            size_t epilogue=SIZE_MAX;
+            for(size_t q=to+6;q<to+44 && epilogue==SIZE_MAX;q+=2) {
+                size_t t=wk_branch(im,q,&kind);
+                if(kind==2 && wk_width(im,q)==4 && t!=SIZE_MAX && wk_in(module.text,t,2) &&
+                   wk_u16(im,t)==0xb001) epilogue=t;
+            }
+            if(epilogue==SIZE_MAX) continue;
+            if(hook!=SIZE_MAX) return kp_unsupported("Ambiguous NOR externalMethod dispatcher");
+            hook=at;original=back;rerun_cave=to;rerun_epilogue=epilogue;fifth_generation=gen;
+        }
     if(hook==SIZE_MAX) return kp_unsupported("NOR externalMethod dispatcher was not found");
     size_t boot_reader=SIZE_MAX,boot_alloc=SIZE_MAX,boot_free=SIZE_MAX;
     if(im->xnu>=2423) {
@@ -731,6 +753,7 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
     size_t flash_nand=SIZE_MAX;
     size_t flash_alloc=SIZE_MAX,flash_free=SIZE_MAX;
     int early_flash=im->xnu>=1878 && im->xnu<2107;
+    struct wk_module flash_module={0};int flash_found=0;
     if(early_flash) {
         struct wk_module flash;
         static const unsigned char dispatcher[]={
@@ -747,6 +770,7 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
             flash_wrap=wk_symbol(im,"__ZN18IOMemoryDescriptor11withAddressEPvm11IODirection");
             flash_alloc=wk_symbol(im,"_IOMallocAligned");
             flash_free=wk_symbol(im,"_IOFreeAligned");
+            flash_module=flash;flash_found=1;
         }
     } else if(im->xnu==2107) {
         struct wk_module flash;
@@ -764,12 +788,15 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
             flash_wrap=wk_symbol(im,"__ZN18IOMemoryDescriptor11withAddressEPvm11IODirection");
             flash_alloc=wk_symbol(im,"_IOMallocAligned");
             flash_free=wk_symbol(im,"_IOFreeAligned");
+            flash_module=flash;flash_found=1;
         }
     }
-    int flash_bridge=flash_original!=SIZE_MAX && flash_slot!=SIZE_MAX && flash_wrap!=SIZE_MAX &&
-                     flash_alloc!=SIZE_MAX && flash_free!=SIZE_MAX &&
+    /* On a re-run the slot already points into the stub; found below. */
+    int flash_rerun=rerun_cave!=SIZE_MAX && flash_found && flash_slot==SIZE_MAX;
+    int flash_bridge=flash_original!=SIZE_MAX && (flash_slot!=SIZE_MAX || flash_rerun) &&
+                     flash_wrap!=SIZE_MAX && flash_alloc!=SIZE_MAX && flash_free!=SIZE_MAX &&
                      (!early_flash || flash_nand!=SIZE_MAX);
-    size_t epilogue=SIZE_MAX;
+    size_t epilogue=rerun_epilogue;
     for(size_t p=default_path;p<default_path+16 && p+4<=module.text.end;p+=2)
         if(wk_u16(im,p)==0xb001) { epilogue=p;break; }
     if(epilogue==SIZE_MAX) return kp_unsupported("NOR dispatcher return path was not found");
@@ -789,9 +816,14 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
     size_t flash_at=(commit_at+commit_size+3u)&~(size_t)3u;
     size_t flash_payload=early_flash ? sizeof nor_flash_early_thumb:sizeof nor_flash_boot_thumb;
     size_t flash_size=flash_bridge ? 12+flash_payload:0;
-    if(nor_cave(im,flash_at+flash_size,&cave))
+    if(rerun_cave!=SIZE_MAX) cave=rerun_cave;
+    else if(nor_cave(im,flash_at+flash_size,&cave))
         return kp_unsupported("No verified executable space for NOR read bridge");
     uint32_t cv=wk_va(im,cave),hv=wk_va(im,hook);
+    if(flash_rerun && flash_bridge) {
+        flash_slot=nor_flash_vtable_slot(im,flash_module,cv+(uint32_t)flash_at+1u);
+        if(flash_slot==SIZE_MAX) return kp_unsupported("Existing Flash Boot Block bridge slot was not found");
+    }
     if(flash_bridge && ((cv+(uint32_t)flash_at+12u)&3u))
         return kp_unsupported("Flash Boot Block stub is not word aligned");
     unsigned char branch[4];
@@ -949,6 +981,9 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
             nor_u32(payload+at+0x12c,(wk_va(im,flash_wrap)|1u)-anchor);
         }
     }
+    if(rerun_cave!=SIZE_MAX && (cave>im->len || flash_at+flash_size>im->len-cave ||
+                                memcmp(im->b+cave,payload,flash_at+flash_size)))
+        return kp_unsupported("Existing NOR read bridge does not match this patcher's payload");
     if(nor_add_payload(cave,cv,payload,flash_at+flash_size,
               commit_bridge ? "bounded NOR read/write/commit selectors":
               write_bridge ? "bounded NOR read/write selectors":"bounded NOR read selector") ||

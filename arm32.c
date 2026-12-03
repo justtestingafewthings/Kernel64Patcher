@@ -277,6 +277,43 @@ static int wk_unique(struct wk_refs r,size_t *p) {
     if (r.overflow || r.count!=1) return -1;
     *p=r.positions[0]; return 0;
 }
+/* Stripped iOS 4-6: AMFI's boot-arg parse `if (PE_parse_boot_argn(
+ * "cs_enforcement_disable", &v, 4) && v) { printf(...); flag = 1; }` keeps its
+ * own enforcement flag. The Thumb branches that skip `movs rX,#1; str rX,[...]`
+ * become NOPs, as if the boot-arg were set. */
+static int wk_cs_enforcement_bootarg(struct wk_image *im) {
+    if(im->xnu<1228) { kp_absent("iPhone OS 1 has no code-signing enforcement");return 0; }
+    size_t s=wk_string(im,"cs_enforcement_disable",0),ref;
+    if(s==SIZE_MAX || wk_unique(wk_refs_to(im,wk_va(im,s)),&ref))
+        return kp_unsupported("No symbols and no unique Thumb cs_enforcement_disable boot-arg parse");
+    struct wk_range code=wk_code(im,ref);
+    size_t store=SIZE_MAX;
+    /* `movs rX,#1` then, within three instructions, `str|strb rX,[rN,#imm]`. */
+    for(size_t q=ref;q<ref+0x30 && q+4<=code.end && store==SIZE_MAX;q+=wk_width(im,q)) {
+        uint16_t h=wk_u16(im,q);
+        if((h&0xf8ff)!=0x2001) continue;
+        for(size_t x=q+2,i=0;i<3 && store==SIZE_MAX;i++,x+=wk_width(im,x)) {
+            uint16_t n=wk_u16(im,x);
+            if(((n&0xf800)==0x6000 || (n&0xf800)==0x7000) && (n&7)==((h>>8)&7)) store=x+2;
+        }
+    }
+    if(store==SIZE_MAX) return kp_unsupported("No flag store after the cs_enforcement_disable boot-arg parse");
+    const unsigned char nop[2]={0x00,0xbf};
+    size_t skips=0,done=0;
+    for(size_t q=ref;q<store;q+=wk_width(im,q)) {
+        int kind;size_t t=wk_branch(im,q,&kind);
+        if(wk_u16(im,q)==0xbf00 && (wk_u16(im,q-2)&0xf800)!=0xe000) done++;
+        if(kind!=1 || t==SIZE_MAX || t<store || wk_width(im,q)!=2) continue;
+        if(wk_add(im,"AMFI cs_enforcement_disable boot-arg",q,nop,2)) return -1;
+        skips++;
+    }
+    if(!skips && done) {
+        for(size_t q=ref;q<store;q+=wk_width(im,q))
+            if(wk_u16(im,q)==0xbf00 && wk_add(im,"AMFI cs_enforcement_disable boot-arg",q,nop,2)) return -1;
+        return 0;
+    }
+    return skips?0:kp_unsupported("No branch skips the cs_enforcement_disable flag store");
+}
 static int wk_policy(struct wk_image *im,enum kp_id id) {
     static const char *const names[]={"_cs_enforcement","_cs_process_enforcement","_cs_process_global_enforcement","_cs_system_enforcement","_cs_require_lv","_cs_system_require_lv"};
     const unsigned char no[4]={0,0x20,0x70,0x47};
@@ -299,6 +336,7 @@ static int wk_policy(struct wk_image *im,enum kp_id id) {
         if(!wk_in(im->modules[0].text,p,4) || wk_add(im,names[i],p,no,4)) return -1;
         found++;
     }
+    if(!found && id==KP_CS_ENFORCEMENT) return wk_cs_enforcement_bootarg(im);
     if(!found) return kp_unsupported("No validated code-signing policy entry; stripped fallback is unavailable");
     return 0;
 }

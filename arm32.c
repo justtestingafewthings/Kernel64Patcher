@@ -277,45 +277,43 @@ static int wk_unique(struct wk_refs r,size_t *p) {
     if (r.overflow || r.count!=1) return -1;
     *p=r.positions[0]; return 0;
 }
-/* Stripped iOS 4-6: AMFI's boot-arg parse `if (PE_parse_boot_argn(
- * "cs_enforcement_disable", &v, 4) && v) { printf(...); flag = 1; }` keeps its
- * own enforcement flag. The Thumb branches that skip `movs rX,#1; str rX,[...]`
- * become NOPs, as if the boot-arg were set. */
+/* AMFI's boot-arg parses `if (PE_parse_boot_argn(name, &v, 4) && v)
+ * { printf(...); flag = 1; }` keep their own flags. The branches that skip
+ * `mov rX,#1; str rX,[...]` become NOPs, as if the boot-arg were set. */
 static void wk_arm_references(struct wk_refs *out,const struct wk_image *im,uint32_t target);
 static int wk_arm_beq(const struct wk_image *im,size_t p,size_t *target);
 static int wk_arm_bne(const struct wk_image *im,size_t p,size_t *target);
 static int wk_arm_nop(uint32_t w);
-static int wk_cs_enforcement_bootarg(struct wk_image *im) {
-    if(im->xnu<1228) { kp_absent("iPhone OS 1 has no code-signing enforcement");return 0; }
-    size_t s=wk_string(im,"cs_enforcement_disable",0),ref;
-    if(s==SIZE_MAX) return kp_unsupported("No symbols and no cs_enforcement_disable boot-arg");
+static int wk_amfi_bootarg(struct wk_image *im,const char *name,const char *label) {
+    size_t s=wk_string(im,name,0),ref;
+    if(s==SIZE_MAX) return kp_unsupported("The AMFI boot-arg string is missing or ambiguous");
     if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) {
         /* ARMv6 kernels build AMFI in ARM mode: `mov rX,#1; str|strb rX,[..]` after
          * the parse, and each `beq|bne` to just after the store becomes a NOP. */
         struct wk_refs arm={{0},0,0};
         wk_arm_references(&arm,im,wk_va(im,s));
-        if(wk_unique(arm,&ref)) return kp_unsupported("No unique reference to the cs_enforcement_disable boot-arg");
+        if(wk_unique(arm,&ref)) return kp_unsupported("No unique reference to the AMFI boot-arg");
         static const unsigned char arm_nop[4]={0x00,0x00,0xa0,0xe1};
         size_t end=SIZE_MAX;
         for(size_t x=ref+8;x<ref+0x60 && x+4<=im->len;x+=4)
             if((read_le32(im->b+x-4)&UINT32_C(0x0c100000))==UINT32_C(0x04000000) &&
                (read_le32(im->b+x-8)&UINT32_C(0x0fff0fff))==UINT32_C(0x03a00001) &&
                ((read_le32(im->b+x-4)>>12)&15)==((read_le32(im->b+x-8)>>12)&15)) { end=x;break; }
-        if(end==SIZE_MAX) return kp_unsupported("No ARM cs_enforcement_disable flag store");
+        if(end==SIZE_MAX) return kp_unsupported("No ARM AMFI boot-arg flag store");
         size_t hits=0,nops=0;
         for(size_t q=ref+4;q+8<end;q+=4) {
             size_t t;
             if((wk_arm_beq(im,q,&t) || wk_arm_bne(im,q,&t)) && t==end) {
-                if(wk_add(im,"AMFI cs_enforcement_disable boot-arg",q,arm_nop,4)) return -1;
+                if(wk_add(im,label,q,arm_nop,4)) return -1;
                 hits++;
             } else if(wk_arm_nop(read_le32(im->b+q))) nops++;
         }
         if(!hits && nops) {
             for(size_t q=ref+4;q+8<end;q+=4)
-                if(wk_arm_nop(read_le32(im->b+q)) && wk_add(im,"AMFI cs_enforcement_disable boot-arg",q,im->b+q,4)) return -1;
+                if(wk_arm_nop(read_le32(im->b+q)) && wk_add(im,label,q,im->b+q,4)) return -1;
             return 0;
         }
-        return hits?0:kp_unsupported("No ARM branch skips the cs_enforcement_disable flag store");
+        return hits?0:kp_unsupported("No ARM branch skips the AMFI boot-arg flag store");
     }
     struct wk_range code=wk_code(im,ref);
     size_t store=SIZE_MAX;
@@ -328,22 +326,27 @@ static int wk_cs_enforcement_bootarg(struct wk_image *im) {
             if(((n&0xf800)==0x6000 || (n&0xf800)==0x7000) && (n&7)==((h>>8)&7)) store=x+2;
         }
     }
-    if(store==SIZE_MAX) return kp_unsupported("No flag store after the cs_enforcement_disable boot-arg parse");
+    if(store==SIZE_MAX) return kp_unsupported("No flag store after the AMFI boot-arg parse");
     const unsigned char nop[2]={0x00,0xbf};
     size_t skips=0,done=0;
     for(size_t q=ref;q<store;q+=wk_width(im,q)) {
         int kind;size_t t=wk_branch(im,q,&kind);
         if(wk_u16(im,q)==0xbf00 && (wk_u16(im,q-2)&0xf800)!=0xe000) done++;
         if(kind!=1 || t==SIZE_MAX || t<store || wk_width(im,q)!=2) continue;
-        if(wk_add(im,"AMFI cs_enforcement_disable boot-arg",q,nop,2)) return -1;
+        if(wk_add(im,label,q,nop,2)) return -1;
         skips++;
     }
     if(!skips && done) {
         for(size_t q=ref;q<store;q+=wk_width(im,q))
-            if(wk_u16(im,q)==0xbf00 && wk_add(im,"AMFI cs_enforcement_disable boot-arg",q,nop,2)) return -1;
+            if(wk_u16(im,q)==0xbf00 && wk_add(im,label,q,nop,2)) return -1;
         return 0;
     }
-    return skips?0:kp_unsupported("No branch skips the cs_enforcement_disable flag store");
+    return skips?0:kp_unsupported("No branch skips the AMFI boot-arg flag store");
+}
+static int wk_cs_enforcement_bootarg(struct wk_image *im) {
+    if(im->xnu<1228) { kp_absent("iPhone OS 1 has no code-signing enforcement");return 0; }
+    if(wk_string(im,"cs_enforcement_disable",0)==SIZE_MAX) return kp_unsupported("No symbols and no cs_enforcement_disable boot-arg");
+    return wk_amfi_bootarg(im,"cs_enforcement_disable","AMFI cs_enforcement_disable boot-arg");
 }
 static int wk_policy(struct wk_image *im,enum kp_id id) {
     static const char *const names[]={"_cs_enforcement","_cs_process_enforcement","_cs_process_global_enforcement","_cs_system_enforcement","_cs_require_lv","_cs_system_require_lv"};
@@ -631,6 +634,10 @@ static int wk_amfi(struct wk_image *im) {
             selected=function;
         }
     }
+    /* No static trust cache to force: let AMFI accept any signature, as the
+     * amfi_allow_any_signature boot-arg would. */
+    if (selected==SIZE_MAX && memmem(im->b,im->len,"amfi_allow_any_signature",24))
+        return wk_amfi_bootarg(im,"amfi_allow_any_signature","AMFI amfi_allow_any_signature boot-arg");
     if (selected==SIZE_MAX)
         return kp_unsupported("Cannot resolve the ARM AMFI static CDHash lookup");
     return wk_add(im,"AMFI static trust-cache lookup",selected,yes,4);

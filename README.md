@@ -15,7 +15,7 @@ Use a decompressed Mach-O kernelcache:
 ./Kernel64Patcher kcache.raw kcache.patched -a
 ```
 
-Use `--list-patches` to list independent long options. On ARM64, `-a` selects AMFI trust, SHA-1 policy, launch constraints, and Developer Mode patches. On ARM32, it selects AMFI trust, code-signing enforcement, and library validation.
+Use `--list-patches` to list independent long options. On ARM64, `-a` selects AMFI trust, SHA-1 policy, launch constraints, and Developer Mode patches. On ARM32, it selects AMFI trust, code-signing enforcement, and library validation. ARM32 kernels whose AMFI has no static trust-cache lookup (iPhone OS 2 to iOS 5, iOS 10 beta 1) get AMFI's `amfi_allow_any_signature` boot-arg parse forced instead.
 
 Flags can be combined:
 

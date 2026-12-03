@@ -281,11 +281,42 @@ static int wk_unique(struct wk_refs r,size_t *p) {
  * "cs_enforcement_disable", &v, 4) && v) { printf(...); flag = 1; }` keeps its
  * own enforcement flag. The Thumb branches that skip `movs rX,#1; str rX,[...]`
  * become NOPs, as if the boot-arg were set. */
+static void wk_arm_references(struct wk_refs *out,const struct wk_image *im,uint32_t target);
+static int wk_arm_beq(const struct wk_image *im,size_t p,size_t *target);
+static int wk_arm_bne(const struct wk_image *im,size_t p,size_t *target);
+static int wk_arm_nop(uint32_t w);
 static int wk_cs_enforcement_bootarg(struct wk_image *im) {
     if(im->xnu<1228) { kp_absent("iPhone OS 1 has no code-signing enforcement");return 0; }
     size_t s=wk_string(im,"cs_enforcement_disable",0),ref;
-    if(s==SIZE_MAX || wk_unique(wk_refs_to(im,wk_va(im,s)),&ref))
-        return kp_unsupported("No symbols and no unique Thumb cs_enforcement_disable boot-arg parse");
+    if(s==SIZE_MAX) return kp_unsupported("No symbols and no cs_enforcement_disable boot-arg");
+    if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) {
+        /* ARMv6 kernels build AMFI in ARM mode: `mov rX,#1; str|strb rX,[..]` after
+         * the parse, and each `beq|bne` to just after the store becomes a NOP. */
+        struct wk_refs arm={{0},0,0};
+        wk_arm_references(&arm,im,wk_va(im,s));
+        if(wk_unique(arm,&ref)) return kp_unsupported("No unique reference to the cs_enforcement_disable boot-arg");
+        static const unsigned char arm_nop[4]={0x00,0x00,0xa0,0xe1};
+        size_t end=SIZE_MAX;
+        for(size_t x=ref+8;x<ref+0x60 && x+4<=im->len;x+=4)
+            if((read_le32(im->b+x-4)&UINT32_C(0x0c100000))==UINT32_C(0x04000000) &&
+               (read_le32(im->b+x-8)&UINT32_C(0x0fff0fff))==UINT32_C(0x03a00001) &&
+               ((read_le32(im->b+x-4)>>12)&15)==((read_le32(im->b+x-8)>>12)&15)) { end=x;break; }
+        if(end==SIZE_MAX) return kp_unsupported("No ARM cs_enforcement_disable flag store");
+        size_t hits=0,nops=0;
+        for(size_t q=ref+4;q+8<end;q+=4) {
+            size_t t;
+            if((wk_arm_beq(im,q,&t) || wk_arm_bne(im,q,&t)) && t==end) {
+                if(wk_add(im,"AMFI cs_enforcement_disable boot-arg",q,arm_nop,4)) return -1;
+                hits++;
+            } else if(wk_arm_nop(read_le32(im->b+q))) nops++;
+        }
+        if(!hits && nops) {
+            for(size_t q=ref+4;q+8<end;q+=4)
+                if(wk_arm_nop(read_le32(im->b+q)) && wk_add(im,"AMFI cs_enforcement_disable boot-arg",q,im->b+q,4)) return -1;
+            return 0;
+        }
+        return hits?0:kp_unsupported("No ARM branch skips the cs_enforcement_disable flag store");
+    }
     struct wk_range code=wk_code(im,ref);
     size_t store=SIZE_MAX;
     /* `movs rX,#1` then, within three instructions, `str|strb rX,[rN,#imm]`. */

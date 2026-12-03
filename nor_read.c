@@ -54,8 +54,8 @@ static int nor_class_module(const struct wk_image *im,struct wk_module *module,c
     }
     return found==1 ? 0 : -1;
 }
-static size_t nor_vtable_slot(const struct wk_image *im,struct wk_module module,uint32_t method) {
-    size_t found=SIZE_MAX,limit=module.header+0x10000;
+static size_t nor_vtable_limit(const struct wk_image *im,struct wk_module module) {
+    size_t limit=module.header+0x10000;
     if(limit<module.header || limit>im->len) limit=im->len;
     if(module.header+28<im->len) {
         uint32_t count=read_le32(im->b+module.header+16);
@@ -72,10 +72,29 @@ static size_t nor_vtable_slot(const struct wk_image *im,struct wk_module module,
         }
         if(extent && module.header+extent<limit) limit=module.header+extent;
     }
+    return limit;
+}
+static size_t nor_vtable_slot(const struct wk_image *im,struct wk_module module,uint32_t method) {
+    size_t found=SIZE_MAX,limit=nor_vtable_limit(im,module);
     for(size_t p=module.header;p+4<=limit;p+=4) {
         if(read_le32(im->b+p)!=method || wk_in(module.text,p,4) || !wk_va(im,p)) continue;
         if(found!=SIZE_MAX) return SIZE_MAX;
         found=p;
+    }
+    return found;
+}
+/* A previous early bridge: the slot points at its stub, which keeps the
+ * stock method at +28 or +36. */
+static size_t nor_bridged_slot(const struct wk_image *im,struct wk_module module,
+                               uint32_t method,size_t *cave) {
+    size_t found=SIZE_MAX,limit=nor_vtable_limit(im,module);
+    for(size_t p=module.header;p+4<=limit;p+=4) {
+        if(wk_in(module.text,p,4) || !wk_va(im,p)) continue;
+        size_t at=wk_off(im,read_le32(im->b+p));
+        if(at==SIZE_MAX || at>im->len || im->len-at<40 || wk_in(module.text,at,4) ||
+           (read_le32(im->b+at+28)!=method && read_le32(im->b+at+36)!=method)) continue;
+        if(found!=SIZE_MAX) return SIZE_MAX;
+        found=p;*cave=at;
     }
     return found;
 }
@@ -208,7 +227,8 @@ static int nor_early_bridge(const struct wk_image *im) {
         nor_early_dispatcher(im,module.text);
     if(original==SIZE_MAX) return kp_unsupported("Early NOR externalMethod dispatcher was not identified");
     uint32_t old_method=wk_va(im,original)|(image2 || im->xnu>=1357 ? 1u:0u);
-    size_t slot=nor_vtable_slot(im,module,old_method);
+    size_t slot=nor_vtable_slot(im,module,old_method),rerun_cave=SIZE_MAX;
+    if(slot==SIZE_MAX) slot=nor_bridged_slot(im,module,old_method,&rerun_cave);
     if(slot==SIZE_MAX) return kp_unsupported("Early NOR externalMethod vtable slot was not identified");
     const unsigned char *stub=NULL;size_t stub_size=0;
     if(im->subtype!=6 && im->subtype!=9 && im->subtype!=11)
@@ -274,7 +294,8 @@ static int nor_early_bridge(const struct wk_image *im) {
     size_t flash_at=stub_at+stub_size;
     size_t flash_size=flash_bridge ? 12+sizeof nor_flash_early_thumb:0;
     size_t cave;
-    if(nor_cave(im,flash_at+flash_size,&cave))
+    if(rerun_cave!=SIZE_MAX) cave=rerun_cave;
+    else if(nor_cave(im,flash_at+flash_size,&cave))
         return kp_unsupported("No verified executable space for early NOR read bridge");
     uint32_t cv=wk_va(im,cave);
     unsigned char *payload=calloc(1,flash_at+flash_size);
@@ -352,6 +373,11 @@ static int nor_early_bridge(const struct wk_image *im) {
         nor_u32(payload+at+0x118,(wk_va(im,flash_wrap)|1u)-anchor);
     }
     unsigned char pointer[4];nor_u32(pointer,cv);
+    if(rerun_cave!=SIZE_MAX && (cave>im->len || flash_at+flash_size>im->len-cave ||
+                                memcmp(im->b+cave,payload,flash_at+flash_size))) {
+        free(payload);
+        return kp_unsupported("Existing early NOR read bridge does not match this patcher's payload");
+    }
     int failed=nor_add_payload(cave,cv,payload,flash_at+flash_size,"early bounded NOR access selectors") ||
                kp_add(slot,wk_va(im,slot),pointer,4,"NOR externalMethod vtable",1);
     if(!failed && flash_bridge) {

@@ -160,6 +160,68 @@ static int da_panic_guard(struct kd_ctx *c,const char *needle,const char *label,
     return 0;
 }
 
+static int da_cond(uint32_t w) {
+    return (w&0xff000010u)==0x54000000u || (w&0x7e000000u)==0x34000000u;
+}
+/* One edge of a decode check. cb[n]z tests wzr; a b.cond's preceding `cmp`
+ * compares a register with itself (Z=C=1, N=V=0). A skip over the failure
+ * block must then be taken and a branch into it must not. */
+static int da_decode_edge(struct kd_ctx *c,size_t q,int into,const char *label) {
+    uint32_t w=kd_word(c,q),cmp=kd_word(c,q-4);
+    if((w&0x7e000000u)==0x34000000u)
+        return ((w>>24)&1)==(uint32_t)into && kd_add_word(c,q,w|31u,label)>=0;
+    unsigned taken=0x2685u>>(w&15)&1; /* eq cs pl vc ls ge le */
+    if((w&15)>=14 || taken==(unsigned)into || (cmp&0x7fe0fc1fu)!=0x6b00001fu) return 0;
+    return kd_add_word(c,q-4,(cmp&~(31u<<16))|((cmp>>5)&31)<<16,label)>=0;
+}
+/* iOS 11-13 decode firmware inline in AppleFirmwareDecodeImage4: the trust
+ * evaluation, manifest property checks and payload hash each lead to a
+ * diagnostic block that returns no payload. */
+static int da_firmware_decode(struct kd_ctx *c,const char *label) {
+    static const char *checks[]={"Img4DecodePerformTrustEvaluatation failed",
+        "Image4: Invalid board id","Image4: Invalid chip id","Image4: Invalid epoch",
+        "Image4: Invalid ecid","Image4: Invalid production status",
+        "Image4: Invalid security mode","Image4: Invalid security domain",
+        "Image4: Payload hash check failed"};
+    size_t anchor=KD_NONE;
+    for(size_t i=0;i<sizeof(checks)/sizeof(*checks);i++) {
+        size_t strings[4],ns=da_strings(c,checks[i],strings,4),ref=KD_NONE;
+        if(!ns || ns==KD_NONE) return da_fail(label);
+        for(size_t s=0;s<ns;s++) {
+            size_t refs[4],nr=da_refs(c,strings[s],refs,4);
+            if(nr==KD_NONE) return da_fail(label);
+            /* Other drivers carry the same Image4 diagnostics. */
+            for(size_t r=0;r<nr;r++) {
+                if(i && (refs[r]+0x2000<anchor || refs[r]>anchor+0x2000)) continue;
+                if(ref!=KD_NONE) return da_fail(label);
+                ref=refs[r];
+            }
+        }
+        if(ref==KD_NONE) return da_fail(label);
+        if(!i) anchor=ref;
+        size_t start,end,block=ref;
+        if(!kd_exec_bounds(c,ref,&start,&end)) return da_fail(label);
+        while(block>start+4 && ref-block<20) {
+            uint32_t w=kd_word(c,block-4);
+            if(da_b(w) || da_bl(w) || da_ret(w) || da_cond(w) || (w&0x7e000000u)==0x36000000u) break;
+            block-=4;
+        }
+        int edges=0;
+        size_t skip=kd_branch(c,block-4);
+        if(da_cond(kd_word(c,block-4)) && skip!=KD_NONE && skip!=block) {
+            if(!da_decode_edge(c,block-4,0,label)) return da_fail(label);
+            edges++;
+        }
+        size_t lo=block>start+0x4000?block-0x4000:start,hi=block+0x4000<end?block+0x4000:end;
+        for(size_t q=lo;q<hi;q+=4) {
+            if(!da_cond(kd_word(c,q)) || kd_branch(c,q)!=block) continue;
+            if(!da_decode_edge(c,q,1,label)) return da_fail(label);
+            edges++;
+        }
+        if(!edges) return da_fail(label);
+    }
+    return 0;
+}
 static int da_firmware(struct kd_ctx *c) {
     const char *label="AppleFirmwareUpdate IMG4 validation";
     size_t strings[4],sites[8],count=0;
@@ -169,7 +231,7 @@ static int da_firmware(struct kd_ctx *c) {
         if(kd_string(c,"AppleFirmwareUpdate")==KD_NONE) {
             kp_absent("AppleFirmwareUpdate driver is absent"); return 0;
         }
-        return da_fail(label);
+        return da_firmware_decode(c,label);
     }
     for(size_t s=0;s<ns;s++) {
         size_t refs[8],nr=da_refs(c,strings[s],refs,8);

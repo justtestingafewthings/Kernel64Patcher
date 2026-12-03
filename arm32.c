@@ -563,6 +563,28 @@ static int wk_legacy_cs_validation(struct wk_image *im) {
     }
     if((old_count==1 && done_count) || (done_count==1 && old_count) || old_count>1 || done_count>1)
         return kp_unsupported("Legacy code-signature result signature is ambiguous or partially patched");
+    if(old_count!=1 && done_count!=1 && im->xnu==1357) {
+        /* Other iPhone OS 3 builds: the Thumb-2 failure label `movs r4,#0xff`
+         * before `mov r0,r6; mov r1,sl; ldr r3,=free; blx r3; mov r0,r4`,
+         * after the PKCS#1 0xff padding scan. AMFI and AppleImage3NORAccess
+         * each carry a copy. */
+        size_t sites[2],count=0;
+        for(size_t p=im->prelink.start+0xa0;p+12<=im->prelink.end;p+=2) {
+            const unsigned char *b=im->b+p;
+            if((b[0]!=0xff && b[0]!=0) || b[1]!=0x24 || memcmp(b+2,"\x30\x46\x51\x46",4) || b[7]!=0x4b ||
+               memcmp(b+8,"\x98\x47\x20\x46",4)) continue;
+            int scan=0;
+            for(size_t q=p-0xa0;q<p;q+=2) if(im->b[q]==0xff && (im->b[q+1]&0xf8)==0x28) scan=1;
+            if(!scan) continue;
+            if(count==2) return kp_unsupported("Legacy code-signature result is ambiguous");
+            sites[count++]=p;
+        }
+        if(!count) return kp_unsupported("No validated legacy code-signature result signature");
+        static const unsigned char zero[2]={0,0x24};
+        for(size_t i=0;i<count;i++)
+            if(kp_add(sites[i],wk_va(im,sites[i]),zero,2,"Legacy code-signature result",0)) return -1;
+        return 0;
+    }
     if(old_count!=1 && done_count!=1) return kp_unsupported("No validated legacy code-signature result signature");
     size_t p=old_count?old:done;
     const unsigned char success_arm[]={0,0x50,0xa0,0xe3};

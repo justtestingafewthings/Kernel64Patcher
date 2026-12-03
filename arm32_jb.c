@@ -1151,6 +1151,98 @@ static unsigned wj_flag_test(const struct wk_image *im,size_t p,unsigned bit) {
     if((a&0xffc0)==0x4280 && (a&7)==((a>>3)&7)) return a&7;
     return wj_lsls(im,p,bit);
 }
+/* watchOS 8 (csflags in proc_ro): `ands rK,rF,#CS_KILL; bne kill` keeps the
+ * send-SIGKILL flag in rK, the kill block ORs CS_KILLED into rF, and `lsls rX,rF,#23`
+ * tests CS_HARD on both paths. The `ands` becomes `ands rK,rF,#0` (flag 0, Z set)
+ * and the CS_HARD tests `cmp rF,rF`. */
+static int wj_cs_invalid_page_ro(struct wk_image *im) {
+    size_t kill=SIZE_MAX,hard[2],nh=0;
+    struct wk_range code=im->modules[0].text;
+    for(size_t p=code.start;p+0x60<=code.end;p+=2) {
+        uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+        if((a&0xfbf0)!=0xf010 || (b&0x8f00)==0x0f00 || (b&0x8000)) continue;
+        uint32_t imm=wj_mimm(a,b);
+        if(imm!=0x200 && !(imm==0 && kill==SIZE_MAX)) continue;
+        unsigned f=a&15;int kind;size_t t=wk_branch(im,p+4,&kind);
+        if(kind!=1 || t==SIZE_MAX || t<=p || t-p>0x30) continue;
+        int killed=0;
+        for(size_t q=t;q<t+12;q+=2) {
+            uint16_t c=wk_u16(im,q),d=wk_u16(im,q+2);
+            killed|=(c&0xfbe0)==0xf040 && (c&15)==f && !(d&0x8000) && wj_mimm(c,d)==0x1000000;
+        }
+        if(!killed) continue;
+        size_t h[2];unsigned n=0;
+        for(size_t q=p+6;q<t+0x20 && n<2;q+=2) if(wj_flag_test(im,q,8)==f) h[n++]=q;
+        int sig=0;
+        for(size_t q=p;q<p+0x100;q+=2) sig|=wk_u16(im,q)==0x2109;
+        if(!n || !sig) continue;
+        if(kill!=SIZE_MAX) return kp_unsupported("Ambiguous cs_invalid_page");
+        kill=p;nh=n;hard[0]=h[0];hard[1]=n>1?h[1]:SIZE_MAX;
+    }
+    if(kill==SIZE_MAX) return kp_unsupported("No validated inlined cs_invalid_page");
+    uint16_t a=wk_u16(im,kill)&~0x0400,b=wk_u16(im,kill+2)&0x0f00;
+    unsigned char ands0[4]={(unsigned char)a,(unsigned char)(a>>8),(unsigned char)b,(unsigned char)(b>>8)};
+    if(wk_add(im,"cs_invalid_page CS_KILL/CS_HARD test",kill,ands0,4)) return -1;
+    unsigned f=wk_u16(im,kill)&15;
+    for(size_t i=0;i<nh;i++) {
+        if(wk_width(im,hard[i])==4 || f>7) return kp_unsupported("cs_invalid_page CS_HARD test is not a 16-bit low-register test");
+        unsigned char c[2]={(unsigned char)(0x80|f<<3|f),0x42};
+        if(wk_add(im,"cs_invalid_page CS_KILL/CS_HARD test",hard[i],c,2)) return -1;
+    }
+    return 0;
+}
+/* Before CS_KILLED (iPhone OS 2 to iOS 4) cs_invalid_page tests CS_KILL
+ * (`tst.w rF,#0x200` / `lsls #22`, kill path calls psignal(p, SIGKILL)), then
+ * CS_HARD (`ands rD,rF,#0x100` / `tst` / `lsls #23`), then CS_VALID. The tests
+ * become `cmp rF,rF`; the `ands` becomes `movs rD,#0; nop` (its result is the
+ * return value), so the page is neither rejected nor fatal. */
+static int wj_cs_invalid_page_legacy(struct wk_image *im) {
+    size_t kill=SIZE_MAX,hard=SIZE_MAX;
+    struct wk_range code=im->modules[0].text;
+    for(size_t p=code.start;p+0x20<=code.end;p+=2) {
+        unsigned f=wj_flag_test(im,p,9);
+        if(f==16) continue;
+        size_t q=p+wk_width(im,p);int kind;
+        wk_branch(im,q,&kind);
+        if(kind!=1) continue;
+        q+=wk_width(im,q);
+        uint16_t a=wk_u16(im,q),b=wk_u16(im,q+2);
+        int ands=(a&0xfbff)==(0xf010|f) && (b&0x8f00)!=0x0f00 && wj_mimm(a,b)==0x100;
+        int movs0=(a&0xf8ff)==0x2000 && b==0xbf00;
+        if(!ands && !movs0 && wj_flag_test(im,q,8)!=f) continue;
+        size_t r=q+(movs0?4:wk_width(im,q));
+        wk_branch(im,r,&kind);
+        if(kind!=1) continue;
+        /* then CS_VALID: `ands rE,rF,#1`, `tst.w rF,#1`, or `movs rX,#1; tst rF,rX` */
+        r+=wk_width(im,r);
+        uint16_t c=wk_u16(im,r),d=wk_u16(im,r+2);
+        int valid=((c&0xfbff)==(0xf010|f) && wj_mimm(c,d)==1) || ((c&0xf8ff)==0x2001 && (d&0xffc0)==0x4200 && (d&7)==f);
+        if(!valid) continue;
+        int sig=0;
+        for(size_t s=p;s<p+0x100;s+=2) sig|=wk_u16(im,s)==0x2109;
+        if(!sig) continue;
+        if(kill!=SIZE_MAX) return kp_unsupported("Ambiguous legacy cs_invalid_page");
+        kill=p;hard=q;
+    }
+    if(kill==SIZE_MAX) return wj_cs_invalid_page_ro(im);
+    unsigned f=wj_flag_test(im,kill,9);
+    for(int i=0;i<2;i++) {
+        size_t q=i?hard:kill;uint16_t a=wk_u16(im,q),b=wk_u16(im,q+2);
+        unsigned char out[4];size_t n;
+        if(i && ((a&0xfbf0)==0xf010 || ((a&0xf8ff)==0x2000 && b==0xbf00)) && wj_flag_test(im,q,8)==16) {
+            unsigned d=(a&0xf8ff)==0x2000?(a>>8)&7:(b>>8)&15;
+            if(d>7) return kp_unsupported("cs_invalid_page CS_HARD result is not a low register");
+            out[0]=0;out[1]=(unsigned char)(0x20|d);out[2]=0x00;out[3]=0xbf;n=4;
+        } else if(wk_width(im,q)==4) {
+            out[0]=(unsigned char)(0xb0|f);out[1]=0xeb;out[2]=(unsigned char)f;out[3]=0x0f;n=4;
+        } else {
+            if(f>7) return kp_unsupported("cs_invalid_page test register is not a low register");
+            out[0]=(unsigned char)(0x80|f<<3|f);out[1]=0x42;n=2;
+        }
+        if(wk_add(im,"cs_invalid_page CS_KILL/CS_HARD test",q,out,n)) return -1;
+    }
+    return 0;
+}
 /* vm_fault_enter's inlined cs_invalid_page: `tst rF,#CS_KILL` guarding
  * `orr rD,rF,#CS_KILLED` stored back to p_csflags, `tst rF,#CS_HARD`, and a
  * SIGKILL (threadsignal(…,9,1) or psignal_internal(…,9)). Both tests become
@@ -1183,7 +1275,7 @@ static int wj_vm_fault_cs(struct wk_image *im) {
             for(size_t i=0;i<nh;i++) edits[ne++]=hard[i];
         }
     }
-    if(!ne) return kp_unsupported("No validated inlined cs_invalid_page");
+    if(!ne) return wj_cs_invalid_page_legacy(im);
     for(size_t i=0;i<ne;i++) {
         size_t q=edits[i];unsigned r=wj_flag_test(im,q,9);
         if(r==16) r=wj_flag_test(im,q,8);

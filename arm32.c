@@ -337,6 +337,7 @@ static int wk_policy(struct wk_image *im,enum kp_id id) {
         found++;
     }
     if(!found && id==KP_CS_ENFORCEMENT) return wk_cs_enforcement_bootarg(im);
+    if(!found && im->xnu<2782) { kp_absent("Library validation arrived with iOS 8");return 0; }
     if(!found) return kp_unsupported("No validated code-signing policy entry; stripped fallback is unavailable");
     return 0;
 }

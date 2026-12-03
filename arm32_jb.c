@@ -998,6 +998,13 @@ static int wj_vm_map_wx(struct wk_image *im,enum kp_id id) {
     int rc=id==KP_VM_MAP_PROTECTION?wj_wx_walk(im,protect,74,"_vm_map_protect","vm_map W^X execute strip"):
                                    wj_wx_walk(im,enter,197,"_vm_map_enter","vm_map W^X execute strip");
     if(rc<0) return -1;
+    if(!rc && id==KP_VM_MAP_PROTECTION) {
+        /* Some builds (watchOS 4.3.2) strip execute only in vm_map_enter. */
+        struct kp_result saved=kp.results[kp.active];size_t mark=kp.count;
+        int enter=wj_wx_walk(im,(const unsigned[2]){10,15},197,"_vm_map_enter","vm_map W^X execute strip");
+        kp.count=mark;kp.results[kp.active]=saved;
+        if(enter>0) { kp_absent("vm_map_protect has no W^X strip on this build; vm_map_enter has one");return 0; }
+    }
     return rc?0:kp_unsupported("No validated vm_map W^X strip");
 }
 

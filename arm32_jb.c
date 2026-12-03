@@ -1199,7 +1199,9 @@ static int wj_setuid(struct wk_image *im) {
         struct wk_range code=im->modules[m].text;
         for(size_t p=code.start+0x40;p+4<=code.end;p+=2) {
             uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
-            if((a&0xfbe0)!=0xf020 || (b&0x8000) || wj_mimm(a,b)!=0xc00) continue;
+            /* `bic rD,rS,#0xc00`, or `movw rK,#0xf3ff` for a following `ands`. */
+            int bic=(a&0xfbe0)==0xf020 && !(b&0x8000) && wj_mimm(a,b)==0xc00;
+            if(!bic && !(a==0xf24f && (b&0xf0ff)==0x30ff)) continue;
             size_t test=SIZE_MAX;int other=0;
             for(size_t q=p-0x30;q<p;q+=2) {
                 if(wj_flag_test(im,q,3)<16) { test=q;other=0; }

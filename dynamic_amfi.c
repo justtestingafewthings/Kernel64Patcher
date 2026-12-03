@@ -831,6 +831,19 @@ static int ka_developer(struct kd_ctx *ctx, const struct ka_scope *scope) {
     }
     if (enable == KD_NONE || disable == KD_NONE) {
         if (forced != KD_NONE && disable == KD_NONE) {
+            /* tvOS force-enables at boot but its AMFI interface table keeps an
+             * unlogged disable entry beside the setter that clears the same flag. */
+            size_t fs; unsigned ff;
+            if (!ka_developer_setter(ctx, forced, 1, &fs, &ff))
+                return ka_fail("developer-mode force setter could not be validated");
+            for (size_t q = forced > 0x40 ? forced - 0x40 : 0; q <= forced + 0x40; q += 4) {
+                size_t s; unsigned f;
+                uint32_t prev = kd_word(ctx, q - 4);
+                if (q == forced || !kd_executable(ctx, q) || (prev != 0xd65f03c0 && prev != 0xd65f0fff) ||
+                    !ka_developer_setter(ctx, q, 0, &s, &f) || s != fs || f != ff) continue;
+                if (ka_unique(&disable, q)) return ka_fail("ambiguous developer-mode disable entry");
+            }
+            if (disable != KD_NONE) { enable = forced; goto setters; }
             kp.results[kp.active].status=KP_ALREADY;
             kp.results[kp.active].reason="Validated platform path already forces Developer Mode";
             return 0;
@@ -839,6 +852,7 @@ static int ka_developer(struct kd_ctx *ctx, const struct ka_scope *scope) {
         kp_absent("Developer Mode interface and setters absent in the mapped AMFI module");
         return 0;
     }
+setters:;
     size_t a, b; unsigned x, y;
     if (!ka_developer_setter(ctx, enable, 1, &a, &x) ||
         !ka_developer_setter(ctx, disable, 0, &b, &y) || a != b || x != y || enable == disable)

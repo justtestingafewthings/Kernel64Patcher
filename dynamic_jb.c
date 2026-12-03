@@ -1178,6 +1178,37 @@ static int dj_protobox(struct kd_ctx *c) {
     return kd_add_word(c,site,0xaa1f03e2,"Sandbox syscall filter mask");
 }
 
+/* spawn_validate_persona (iOS 17.6+): when the caller's uid
+ * (`ldr wU,[xC,#0x18]; cbz wU`) is not 0, a persona with uid
+ * (`ldr wN,[xP,#8]; cbz wN`) or gid (`ldr wN,[xP,#0xc]; cbz wN`) 0 is refused.
+ * Both persona checks become NOPs. */
+static int dj_persona(struct kd_ctx *c) {
+    size_t site=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+3)&~(size_t)3;p+24<=r->off+r->size;p+=4) {
+            uint32_t w[6];
+            for(unsigned k=0;k<6;k++) w[k]=kd_word(c,p+4*k);
+            if((w[0]&0xfffffe10)!=0xb9401a00 || (w[1]&0xff00001f)!=(0x34000000|(w[0]&31))) continue;
+            if((w[2]&0xffc00000)!=0xb9400000 || ((w[2]>>10)&0xfff)!=2 ||
+               (w[4]&0xffc00000)!=0xb9400000 || ((w[4]>>10)&0xfff)!=3 || ((w[2]^w[4])&0x3e0)) continue;
+            int ok=1;
+            for(unsigned k=3;k<6;k+=2)
+                ok&=w[k]==0xd503201f || (w[k]&0xff00001f)==(0x34000000|(w[k-1]&31));
+            if(!ok) continue;
+            if(site!=KD_NONE) return kp_unsupported("Ambiguous spawn_validate_persona root checks");
+            site=p;
+        }
+    }
+    if(site==KD_NONE) {
+        if(c->xnu<10063) { kp_absent("spawn_validate_persona has no root persona check before iOS 17.6");return 0; }
+        return kp_unsupported("No validated spawn_validate_persona root checks");
+    }
+    return kd_add_word(c,site+12,0xd503201f,"spawn_validate_persona uid 0 check") ||
+           kd_add_word(c,site+20,0xd503201f,"spawn_validate_persona gid 0 check");
+}
+
 static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return dj_tfp0(c);
@@ -1192,6 +1223,7 @@ static int patch_jailbreak(struct kd_ctx *c,enum kp_id id) {
     case KP_APFS_SEALED_LIVEFS:return dj_apfs_sealed_livefs(c);
     case KP_CSOPS:return dj_csops(c);
     case KP_PROTOBOX:return dj_protobox(c);
+    case KP_PERSONA:return dj_persona(c);
     case KP_VM_MAP_ENTER: {
         /* mach_vm_allocate (trap 10) -> vm_map_enter's cur_protection W^X strip. */
         int rc=dj_wx_from_trap(c,10,"vm_map W^X execute strip");

@@ -1200,6 +1200,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_NOSUID:return wj_nosuid(im);
     case KP_CSOPS:return wj_csops(im);
     case KP_VM_FAULT_CS:return wj_vm_fault_cs(im);
+    case KP_PERSONA:kp_absent("ARM32 kernels predate the root persona check");return 0;
     case KP_PROTOBOX:
         if(memmem(im->b,im->len,"(apply-protobox)",16)) return kp_unsupported("ARM32 protobox has no finder");
         kp_absent("This kernel has no Sandbox protobox");return 0;

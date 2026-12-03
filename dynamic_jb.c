@@ -528,9 +528,48 @@ static size_t dj_amfi_hook(const struct kd_ctx *c,const struct ka_scope *s,unsig
     for(unsigned r=1;r<31;r++) if(counts[r]>counts[base]) base=r;
     if(counts[base]<12) return KD_NONE;
     *base_out=base;
+    /* iOS 8 keeps the ops table inside a larger struct addressed by the base:
+     * `add xD,xConf,#imm` builds base+start and stores it as mpc_ops. Track
+     * registers that hold base+offset and take the stored offset whose
+     * cred_label_update_execve slot holds a hook. */
+    unsigned stored[512];size_t nstored=0;
+    uint64_t pointers[16];size_t npointers=0;
+    uint64_t rel[32]={0};size_t relpos[32];unsigned relvalid=1u<<base;
+    for(unsigned r=0;r<32;r++) relpos[r]=s->code;
+    for(size_t p=s->code+8;p+4<=s->code_end;p+=4) {
+        uint32_t w=kd_word(c,p);unsigned t=dj_store_slot(w,&b,0,1,&slot);
+        if(t<32 && b==base && slot<JB_MPO_COUNT+64 && dj_reg_code(c,p,t,s->code)!=KD_NONE && nstored<512)
+            stored[nstored++]=slot;
+        unsigned rd=w&31,rn=(w>>5)&31;
+        if((w&0xffe0ffe0)==0xaa0003e0) { /* mov xD,xM */
+            unsigned rm=(w>>16)&31;
+            relvalid=(relvalid&~(1u<<rd))|((relvalid>>rm&1)<<rd);rel[rd]=rel[rm];relpos[rd]=p;
+        } else if((w&0xff800000)==0x91000000 || (w&0xff800000)==0xd1000000) { /* add/sub xD,xN,#imm */
+            uint64_t imm=((w>>10)&0xfff)<<((w>>22)&1?12:0);
+            relvalid=(relvalid&~(1u<<rd))|((relvalid>>rn&1)<<rd);
+            rel[rd]=(w&0x40000000)?rel[rn]-imm:rel[rn]+imm;relpos[rd]=p;
+        } else if((w&0xffe00c00)==0xf8000c00) { /* str xT,[xN,#imm]! */
+            int64_t imm=(int64_t)((w>>12)&0x1ff);if(imm&0x100) imm-=0x200;
+            rel[rn]+=(uint64_t)imm;relpos[rn]=p;
+        }
+        if((w&0xffc00000)==0xf9000000 && (relvalid>>rd&1) && rd!=base && p-relpos[rd]<=64 && npointers<16)
+            pointers[npointers++]=rel[rd];
+        if(da_bl(w)) relvalid&=0xfff80000u;
+        relvalid|=1u<<base;rel[base]=0;
+    }
+    uint64_t start=0;unsigned candidates=0;
+    for(size_t i=0;i<npointers;i++) {
+        uint64_t q=pointers[i];int ok=q && !(q&7) && q<0x1000,execve=0;
+        for(size_t j=0;j<nstored && ok;j++) ok=stored[j]>=q/8;
+        for(size_t j=0;j<nstored;j++) execve|=stored[j]==q/8+JB_MPO_CRED_LABEL_UPDATE_EXECVE;
+        if(!ok || !execve || q==start) continue;
+        start=q;candidates++;
+    }
+    if(candidates>1) return KD_NONE;
+    unsigned want=index+(unsigned)(start/8);
     size_t found=KD_NONE;
     for(size_t p=s->code+8;p+4<=s->code_end;p+=4) {
-        unsigned t=dj_store_slot(kd_word(c,p),&b,index,0,&slot);
+        unsigned t=dj_store_slot(kd_word(c,p),&b,want,0,&slot);
         if(t>=32 || b!=base) continue;
         size_t fn=dj_reg_code(c,p,t,s->code);
         if(fn==KD_NONE) continue;
@@ -1302,6 +1341,7 @@ static size_t dj_amfi_execve(const struct kd_ctx *c) {
  * CS_PLATFORM_BINARY into *csflags (the 10th argument, at [sp,#8] on return)
  * and then returns with the original `ret`/`retab`. */
 static int dj_platform_binary(struct kd_ctx *c) {
+    if(c->xnu<2782) { kp_absent("CS_PLATFORM_BINARY arrived with iOS 8");return 0; }
     size_t fn=dj_amfi_execve(c),end;
     if(fn==KD_NONE) return kp_unsupported("No AMFI cred_label_update_execve hook");
     if(!kd_exec_bounds(c,fn,NULL,&end)) return -1;

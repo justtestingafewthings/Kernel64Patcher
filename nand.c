@@ -603,6 +603,65 @@ static int np_ppn_preserve(struct wk_image *im) {
     return strings ? 0 : kp_unsupported("PPN nand-enable-reformat boot-arg name was not found");
 }
 
+/* A previous run's result substitution: `r0 = value` where the formatter call
+ * was, and r0 or a copy of it is then
+ * compared with `tested`. Compilers fold such constant tests, so this shape
+ * only comes from the patch. Returns the site, or SIZE_MAX. */
+static size_t np_substituted(const struct wk_image *im,const struct np_function *f,
+                             size_t ref,unsigned value,unsigned tested,int many,size_t after) {
+    size_t found=SIZE_MAX,lo=ref-f->start>112?ref-112:f->start;
+    if(after!=SIZE_MAX && after<ref && lo<=after) lo=after+np_width(im,after,f->arm);
+    for(size_t p=lo;p<ref;p+=np_width(im,p,f->arm)) {
+        if(f->arm ? read_le32(im->b+p)!=(0xe3a00000|value) : wk_u16(im,p)!=(0x2000|value)) continue;
+        unsigned copies=1;int test=0;size_t q=p+np_width(im,p,f->arm);
+        for(int n=0;n<5 && q<ref && !test;n++,q+=np_width(im,q,f->arm)) {
+            if(f->arm) {
+                uint32_t w=read_le32(im->b+q);unsigned rd=(w>>12)&15,rn=(w>>16)&15;
+                if((w&0xfff0ffff)==(0xe3500000|tested) && (copies>>rn&1)) test=1;
+                else if(!tested && (w&0xfff00fff)==0xe2500000 && (copies>>rn&1)) test=1;
+                else if((w&0xfffff000)==0xe1a00000 && (copies>>(w&15)&1)) copies|=1u<<rd;
+            } else {
+                uint16_t h=wk_u16(im,q);
+                if((h&0xf8ff)==(0x2800|tested) && (copies>>((h>>8)&7)&1)) test=1;
+                else if(!tested && (h&0xf500)==0xb100 && (copies>>(h&7)&1)) test=1;
+                else if((h&0xffc0)==0x4600 && (copies>>((h>>3)&7)&1)) copies|=1u<<(h&7);
+                else if((h&0xf800)==0x2000 || (h&0xf800)==0x4800 || (h&0xf800)==0x9800)
+                    copies&=~(1u<<((h>>8)&7)); /* movs, ldr literal, ldr sp */
+                else if((h&0xf800)==0x6800) copies&=~(1u<<(h&7));
+                else if(h!=0x46c0 && (h&0xfbf0)!=0xf2c0) break; /* nop, movt */
+            }
+        }
+        if(!test) continue;
+        if(found!=SIZE_MAX && !many) return SIZE_MAX;
+        if(found==SIZE_MAX) found=p;
+    }
+    return found;
+}
+/* Discovery fails on a patched initializer because its formatter calls are
+ * gone. Recognise the complete previous result instead: the VFL and FTL
+ * substitutions, the production one when present, and at least two writer or
+ * reformat paths redirected to the VFL failure site. */
+static int np_already(const struct wk_image *im,const struct np_function *f,size_t vfl) {
+    size_t site=np_substituted(im,f,vfl,1,0,0,SIZE_MAX),ref;
+    if(site==SIZE_MAX) return 0;
+    unsigned branches=0;
+    for(size_t p=f->start;p<f->end;p+=np_width(im,p,f->arm)) {
+        if(f->arm) {
+            uint32_t w=read_le32(im->b+p);
+            if((w&0xff000000)==0xea000000 &&
+               wk_off(im,wk_va(im,p)+8+(uint32_t)wk_signed((w&0xffffff)<<2,26))==site) branches++;
+        } else {int kind;if(wk_branch(im,p,&kind)==site && kind==2) branches++;}
+    }
+    if(branches<2) return 0;
+    struct np_function g=*f;
+    const char *ftl="[FTL:MSG] FTL_Format";
+    if(np_reference(im,ftl,&g,&ref,1)==1) ftl="[FTL:MSG] FTL Format";
+    g=*f;
+    if(np_reference(im,ftl,&g,&ref,0) || np_substituted(im,&g,ref,1,0,0,site)==SIZE_MAX) return 0;
+    g=*f;int r=np_reference(im,"[WMR:INF] Calling VFL_ProductionFormat()",&g,&ref,1);
+    if(r<0 || (!r && np_substituted(im,&g,ref+96>g.end?g.end:ref+96,0,1,1,SIZE_MAX)==SIZE_MAX)) return 0;
+    return 1;
+}
 static int np_preserve(struct wk_image *im) {
     if(im->subtype==12) { kp_absent("NAND preservation does not apply to watchOS");return 0; }
     /* Some raw-NAND kernels also carry the PPN driver, so prefer the VFL path. */
@@ -616,7 +675,12 @@ static int np_preserve(struct wk_image *im) {
         return kp_unsupported("Cannot identify one NAND initializer and its format result checks");
     }
     struct np_call vfl_call,ftl_call,prod_call;
-    if(np_checked_call(im,&f,vfl,&vfl_call)) return kp_unsupported("NAND VFL format failure path is unresolved");
+    if(np_checked_call(im,&f,vfl,&vfl_call)) {
+        if(!np_already(im,&f,vfl)) return kp_unsupported("NAND VFL format failure path is unresolved");
+        kp.results[kp.active].status=KP_ALREADY;
+        kp.results[kp.active].reason="NAND formatter results and writer paths are already redirected";
+        return 0;
+    }
     if(np_format_calls(im,&f,vfl_call,1,"Reject automatic NAND VFL formatting"))
         return kp_unsupported("NAND VFL formatter and its initializer call sites are unresolved");
     int r=np_reference(im,"[WMR:INF] Calling VFL_ProductionFormat()",&f,&production,0);

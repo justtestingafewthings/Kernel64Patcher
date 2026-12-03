@@ -606,37 +606,89 @@ static int wj_sandbox(struct wk_image *im) {
  * rHook from MOVW/MOVT (+ADD pc) or a literal load. Returns the hook for
  * `index` (Thumb bit kept) or 0; the ops base is the register with the most
  * code-pointer stores. */
+static uint32_t wj_mimm(uint16_t a,uint16_t b);
 static uint32_t wj_amfi_hook(const struct wk_image *im,struct wk_range code,unsigned index) {
-    unsigned counts[16]={0};uint32_t found=0;
+    unsigned counts[16]={0};
+    uint32_t stored_off[512],stored_val[512];size_t nstored=0;
+    uint32_t pointers[16];size_t npointers=0;
     for(int pass=0;pass<2;pass++) {
         unsigned base=0;
         if(pass) {
             for(unsigned r=1;r<16;r++) if(r!=13 && counts[r]>counts[base]) base=r;
             if(base==13 || counts[base]<8) return 0;
         }
-        uint32_t value[16]={0};unsigned valid=0;
+        /* rel[r]: r holds base+rel[r] (relvalid). Some kernels (iOS 8, watchOS 1)
+         * keep the ops table inside a larger struct; its address is stored as
+         * the policy's mpc_ops pointer. */
+        uint32_t value[16]={0},rel[16]={0};unsigned valid=0,relvalid=0;
         for(size_t p=code.start;p+4<=code.end;p+=wk_width(im,p)) {
             uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);unsigned rd,rt=16,rn=16,off=0;uint32_t v;int high,kind;
-            if((a&0xff00)==0xb500) valid=0;
-            if(wk_mov(a,b,&rd,&v,&high)) { value[rd]=high?((valid>>rd&1)?(value[rd]&0xffff):0)|(v<<16):v;valid|=1u<<rd;continue; }
+            if((a&0xff00)==0xb500) valid=relvalid=0;
+            if(wk_mov(a,b,&rd,&v,&high)) {
+                value[rd]=high?((valid>>rd&1)?(value[rd]&0xffff):0)|(v<<16):v;valid|=1u<<rd;
+                relvalid=(relvalid&~(1u<<rd))|((unsigned)(pass && rd==base)<<rd);rel[rd]=0;continue;
+            }
             if((a&0xff78)==0x4478) { rd=(a&7)|((a>>4)&8);if(valid>>rd&1) value[rd]+=wk_va(im,p)+4;continue; }
+            if((a&0xff00)==0x4600) { /* mov rD,rM, e.g. into a high register */
+                unsigned rm=(a>>3)&15;rd=(a&7)|((a>>4)&8);
+                value[rd]=value[rm];valid=(valid&~(1u<<rd))|((valid>>rm&1)<<rd);
+                rel[rd]=rel[rm];relvalid=(relvalid&~(1u<<rd))|((relvalid>>rm&1)<<rd);continue;
+            }
             if((a&0xf800)==0x4800) {
                 rd=(a>>8)&7;size_t q=wk_off(im,((wk_va(im,p)+4)&~3u)+(a&255)*4);
                 if(q!=SIZE_MAX && im->len-q>=4) { value[rd]=read_le32(im->b+q);valid|=1u<<rd; } else valid&=~(1u<<rd);
+                relvalid=(relvalid&~(1u<<rd))|((unsigned)(pass && rd==base)<<rd);rel[rd]=0;
                 continue;
+            }
+            if(pass) {
+                /* add.w/sub.w rD,rN,#imm; adds/subs rD,rN,#imm3; str rT,[rN,#imm]! */
+                if(((a&0xfbe0)==0xf100 || (a&0xfbe0)==0xf1a0) && !(b&0x8000)) {
+                    unsigned n=a&15;rd=(b>>8)&15;uint32_t imm=wj_mimm(a,b);
+                    rel[rd]=(a&0xfbe0)==0xf100?rel[n]+imm:rel[n]-imm;
+                    relvalid=(relvalid&~(1u<<rd))|((relvalid>>n&1)<<rd);valid&=~(1u<<rd);
+                } else if((a&0xfc00)==0x1c00) {
+                    unsigned n=(a>>3)&7,imm=(a>>6)&7;rd=a&7;
+                    rel[rd]=(a&0x200)?rel[n]-imm:rel[n]+imm;
+                    relvalid=(relvalid&~(1u<<rd))|((relvalid>>n&1)<<rd);valid&=~(1u<<rd);
+                } else if((a&0xfff0)==0xf840 && (b&0x0f00)==0x0f00) { rel[a&15]+=b&255;valid&=~(1u<<(a&15)); }
+                uint32_t list=0;unsigned single=16;
+                if((a&0xf800)==0x6000) single=a&7;
+                else if((a&0xfff0)==0xf8c0 || ((a&0xfff0)==0xf840 && (b&0x0800))) single=b>>12;
+                else if((a&0xffd0)==0xe880) list=b;
+                else if((a&0xf800)==0xc000) list=a&255;
+                if(single<16) list|=1u<<single;
+                for(unsigned r=0;r<16;r++)
+                    if((list>>r&1) && (relvalid>>r&1) && !(valid>>r&1 && wj_code(im,wk_off(im,value[r]&~1u))) &&
+                       npointers<16) pointers[npointers++]=rel[r];
             }
             if((a&0xf800)==0x6000) { rt=a&7;rn=(a>>3)&7;off=((a>>6)&31)*4; }
             else if((a&0xfff0)==0xf8c0) { rt=b>>12;rn=a&15;off=b&0xfff; }
             if(rt<16 && (valid>>rt&1) && wj_code(im,wk_off(im,value[rt]&~1u)) && off/4<JB_MPO_COUNT && !(off&3)) {
                 if(!pass) counts[rn]++;
-                else if(rn==base && off==index*4) {
-                    if(found && found!=value[rt]) return 0;
-                    found=value[rt];
-                }
+                else if(rn==base && nstored<512) { stored_off[nstored]=off;stored_val[nstored++]=value[rt]; }
             }
             (void)wk_branch(im,p,&kind);
-            if(kind==3) valid&=~0x100fu;
+            if(kind==3) valid&=~0x100fu,relvalid&=~0x100fu;
         }
+    }
+    /* The ops start: base itself, or the one stored base-relative pointer
+     * below every hook store. */
+    /* AMFI always implements cred_label_update_execve, so a real start has a
+     * hook stored at its slot; that also rejects other stored pointers such
+     * as mpc_field_off. */
+    uint32_t start=0;unsigned candidates=0;
+    for(size_t i=0;i<npointers;i++) {
+        uint32_t c=pointers[i];int below=c && !(c&3),execve=0;
+        for(size_t j=0;j<nstored && below;j++) below=stored_off[j]>=c;
+        for(size_t j=0;j<nstored;j++) execve|=stored_off[j]==c+JB_MPO_CRED_LABEL_UPDATE_EXECVE*4;
+        if(!below || !execve || c==start) continue;
+        start=c;candidates++;
+    }
+    if(candidates>1) return 0;
+    uint32_t found=0;
+    for(size_t j=0;j<nstored;j++) if(stored_off[j]==start+index*4) {
+        if(found && found!=stored_val[j]) return 0;
+        found=stored_val[j];
     }
     return found;
 }
@@ -663,6 +715,115 @@ static int wj_amfi_hooks(struct wk_image *im,const struct jb_hook *hooks,size_t 
         hooked++;
     }
     return hooked;
+}
+/* AMFI's mpo_cred_label_update_execve (Thumb bit kept), or 0. */
+static uint32_t wj_amfi_execve(const struct wk_image *im) {
+    size_t s=wk_string(im,"Apple Mobile File Integrity",0);
+    struct wk_range code={0,0};
+    if(s==SIZE_MAX) return 0;
+    for(size_t m=0;m<im->nmodules;m++) if(wk_in(im->modules[m].strings,s,1)) code=im->modules[m].text;
+    if(!code.end) {
+        size_t ref;
+        if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) return 0;
+        code=wk_code(im,ref);
+    }
+    uint32_t fn=wj_amfi_hook(im,code,JB_MPO_CRED_LABEL_UPDATE_EXECVE);
+    if(!fn) {
+        int ambiguous=0;size_t ops=wj_policy_ops(im,"Apple Mobile File Integrity","AMFI",&ambiguous);
+        if(ops!=SIZE_MAX) fn=read_le32(im->b+ops+JB_MPO_CRED_LABEL_UPDATE_EXECVE*4);
+    }
+    return fn && wj_code(im,wk_off(im,fn&~1u))?fn:0;
+}
+/* `ldr rX,[r7,#0x20]` (stack argument 6, u_int *csflags) used for both a load
+ * and a store through rX in the hook's first 0xa00 bytes. */
+static int wj_csflags_arg(const struct wk_image *im,size_t fn) {
+    struct wk_range code=wk_code(im,fn);
+    unsigned holders=0,read=0,written=0;
+    for(size_t p=fn;p<fn+0xa00 && p+4<=code.end;p+=wk_width(im,p)) {
+        uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);int kind;
+        if(a==0xf8d7 && (b&0xfff)==0x20) { holders|=1u<<(b>>12);continue; }
+        if((a&0xfff8)==0x6a38) { holders|=1u<<(a&7);continue; } /* ldr rX,[r7,#0x20] */
+        if((a&0xff00)==0x4600) {
+            unsigned rm=(a>>3)&15,rd=(a&7)|((a>>4)&8);
+            holders=(holders&~(1u<<rd))|((holders>>rm&1)<<rd);continue;
+        }
+        unsigned rn=16,load=0;
+        if((a&0xfff0)==0xf8d0 && (b&0xfff)==0) { rn=a&15;load=1; }
+        else if((a&0xfff0)==0xf8c0 && (b&0xfff)==0) rn=a&15;
+        else if((a&0xffc0)==0x6800) { rn=(a>>3)&7;load=1; }
+        else if((a&0xffc0)==0x6000) rn=(a>>3)&7;
+        if(rn<16 && (holders>>rn&1)) { if(load) read=1; else written=1; }
+        (void)wk_branch(im,p,&kind);
+        if(kind==3) holders&=~0x100fu;
+    }
+    return read && written;
+}
+/* Zero padding at the end of the kernel's own __TEXT, after its last section. */
+static size_t wj_text_tail(const struct wk_image *im,size_t need) {
+    const unsigned char *b=im->b;
+    uint32_t n=read_le32(b+16);size_t p=28;
+    for(uint32_t i=0;i<n && p+56<=im->len;i++) {
+        uint32_t cmd=read_le32(b+p),size=read_le32(b+p+4);
+        if(size<8) return SIZE_MAX;
+        if(cmd==1 && !memcmp(b+p+8,"__TEXT\0",7)) {
+            uint32_t fo=read_le32(b+p+32),fs=read_le32(b+p+36),ns=read_le32(b+p+48);
+            if(fo>im->len || fs>im->len-fo || ns>(size-56)/68) return SIZE_MAX;
+            size_t last=fo,end=fo+fs;
+            for(uint32_t j=0;j<ns;j++) {
+                size_t q=p+56+(size_t)j*68;
+                uint32_t at=read_le32(b+q+40),length=read_le32(b+q+36);
+                if(at && length && at+(size_t)length>last) last=at+(size_t)length;
+            }
+            if(end<need) return SIZE_MAX;
+            size_t at=(end-need)&~(size_t)3;
+            return at>=last?at:SIZE_MAX;
+        }
+        p+=size;
+    }
+    return SIZE_MAX;
+}
+/* AMFI's execve hook gets a wrapper: its `push {r4-r7,lr}; add r7,sp,#12`
+ * becomes `b.w stub`. The stub copies 16 stack argument words, calls the
+ * relocated prologue (which continues at hook+4), then ORs CS_PLATFORM_BINARY
+ * into *csflags, the 7th stack argument, before returning the hook's result. */
+static int wj_platform_binary(struct wk_image *im) {
+    static const unsigned char stub[184]={
+        0x92,0xb0,0xcd,0xf8,0x44,0xe0,0xdd,0xf8,0x60,0xc0,0xcd,0xf8,0x40,0xc0,0xdd,0xf8,
+        0x48,0xc0,0xcd,0xf8,0x00,0xc0,0xdd,0xf8,0x4c,0xc0,0xcd,0xf8,0x04,0xc0,0xdd,0xf8,
+        0x50,0xc0,0xcd,0xf8,0x08,0xc0,0xdd,0xf8,0x54,0xc0,0xcd,0xf8,0x0c,0xc0,0xdd,0xf8,
+        0x58,0xc0,0xcd,0xf8,0x10,0xc0,0xdd,0xf8,0x5c,0xc0,0xcd,0xf8,0x14,0xc0,0xdd,0xf8,
+        0x60,0xc0,0xcd,0xf8,0x18,0xc0,0xdd,0xf8,0x64,0xc0,0xcd,0xf8,0x1c,0xc0,0xdd,0xf8,
+        0x68,0xc0,0xcd,0xf8,0x20,0xc0,0xdd,0xf8,0x6c,0xc0,0xcd,0xf8,0x24,0xc0,0xdd,0xf8,
+        0x70,0xc0,0xcd,0xf8,0x28,0xc0,0xdd,0xf8,0x74,0xc0,0xcd,0xf8,0x2c,0xc0,0xdd,0xf8,
+        0x78,0xc0,0xcd,0xf8,0x30,0xc0,0xdd,0xf8,0x7c,0xc0,0xcd,0xf8,0x34,0xc0,0xdd,0xf8,
+        0x80,0xc0,0xcd,0xf8,0x38,0xc0,0xdd,0xf8,0x84,0xc0,0xcd,0xf8,0x3c,0xc0,0x00,0xf0,
+        0x0f,0xf8,0xdd,0xf8,0x40,0xc0,0xbc,0xf1,0x00,0x0f,0x05,0xd0,0xdc,0xf8,0x00,0x10,
+        0x41,0xf0,0x80,0x61,0xcc,0xf8,0x00,0x10,0xdd,0xf8,0x44,0xe0,0x12,0xb0,0x70,0x47,
+        0xf0,0xb5,0x03,0xaf,0,0,0,0 /* b.w hook+4 */
+    };
+    if(im->xnu<2782) { kp_absent("CS_PLATFORM_BINARY arrived with iOS 8");return 0; }
+    uint32_t hook=wj_amfi_execve(im);
+    size_t fn=hook?wk_off(im,hook&~1u):SIZE_MAX;
+    if(fn==SIZE_MAX || !(hook&1)) return kp_unsupported("No Thumb AMFI cred_label_update_execve hook");
+    unsigned char body[sizeof stub];memcpy(body,stub,sizeof body);
+    size_t cave=SIZE_MAX;
+    int kind;size_t existing=wk_branch(im,fn,&kind);
+    if(kind==2 && wk_width(im,fn)==4 && existing!=SIZE_MAX && existing+sizeof stub<=im->len &&
+       !memcmp(im->b+existing,stub,sizeof stub-4)) cave=existing; /* a previous run */
+    else if(wk_u16(im,fn)!=0xb5f0 || wk_u16(im,fn+2)!=0xaf03)
+        return kp_unsupported("AMFI execve hook prologue is not push {r4-r7,lr}; add r7,sp,#12");
+    else if(!wj_csflags_arg(im,fn)) return kp_unsupported("AMFI execve hook does not update *csflags from [r7,#0x20]");
+    else if((cave=wj_text_tail(im,sizeof stub))==SIZE_MAX)
+        return kp_unsupported("No room for the platform-binary stub in kernel text padding");
+    else for(size_t i=0;i<sizeof stub;i++) if(im->b[cave+i]) return kp_unsupported("Kernel text padding is not zero");
+    uint32_t cv=wk_va(im,cave);unsigned char entry[4];
+    if(nor_branch32(cv+0xb4,hook+4-1,0,body+0xb4) || nor_branch32(wk_va(im,fn),cv,0,entry))
+        return kp_unsupported("platform-binary stub is out of Thumb branch range");
+    if(cave==existing && memcmp(im->b+cave,body,sizeof body))
+        return kp_unsupported("Existing platform-binary stub does not match this patcher's");
+    for(size_t at=0;at<sizeof body;at+=4)
+        if(kp_add(cave+at,cv+(uint32_t)at,body+at,4,"platform-binary csflags wrapper",0)) return -1;
+    return wk_add(im,"AMFI execve hook entry",fn,entry,4);
 }
 /* The same MAC hooks in AMFI and Sandbox decide task-port and debugger access. */
 static int wj_policy_pair(struct wk_image *im,const struct jb_hook *hooks,size_t n,const char *name) {
@@ -1556,6 +1717,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_APFS_ROOT_SNAPSHOT:return jb_apfs_root_snapshot(im->b,im->len,im->xnu,wj_va64,im);
     case KP_TFP_ANYONE:return wj_policy_pair(im,jb_task_hooks,sizeof(jb_task_hooks)/sizeof(*jb_task_hooks),"MAC task-port check hook");
     case KP_GET_TASK_ALLOW:return wj_policy_pair(im,jb_debug_hooks,sizeof(jb_debug_hooks)/sizeof(*jb_debug_hooks),"MAC debug check hook");
+    case KP_PLATFORM_BINARY:return wj_platform_binary(im);
     default:return kp_unsupported("This jailbreak patch has no ARM32 finder");
     }
 }

@@ -603,7 +603,7 @@ static int np_ppn_preserve(struct wk_image *im) {
 }
 
 static int np_preserve(struct wk_image *im) {
-    if(im->subtype==12) return kp_unsupported("NAND preservation does not apply to watchOS");
+    if(im->subtype==12) { kp_absent("NAND preservation does not apply to watchOS");return 0; }
     /* Some raw-NAND kernels also carry the PPN driver, so prefer the VFL path. */
     if(!memmem(im->b,im->len,"[FTL:MSG] VFL_Format",20) &&
        memmem(im->b,im->len,"Unformatted media requires nand-enable-reformat boot-arg",56))

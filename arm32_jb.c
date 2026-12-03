@@ -1226,6 +1226,108 @@ static int wj_setuid(struct wk_image *im) {
     return wk_add(im,"exec MNT_NOSUID setuid strip",site,w?wide:narrow,w?4:2);
 }
 
+/* Low-register `mov rD,rM` (16-bit), or 16 if w is not one. */
+static unsigned wj_mov_lo(uint16_t w,unsigned *m) {
+    if((w&0xff00)!=0x4600) return 16;
+    *m=(w>>3)&15;
+    return (w&7)|((w>>4)&8);
+}
+/* `mov r0,rV` or Thumb-1 `adds r0,rV,#0`; returns V or 16. */
+static unsigned wj_r0_from(uint16_t h) {
+    unsigned m;
+    if(wj_mov_lo(h,&m)==0) return m;
+    if((h&0xffc7)==0x1c00) return (h>>3)&7;
+    return 16;
+}
+/* iPhone OS 2 to iOS 4 dounmount, reached from the unmount syscall:
+ * `vnode_getwithref(vp); vnode_rele(vp); vnode_lock_spin(vp)` as three calls on the
+ * same vnode, then the `mnt_crossref` test (`cmp rX,#0`). Returns the vnode_rele call. */
+static size_t wj_dounmount_legacy(const struct wk_image *im) {
+    static size_t level[256],next[256],ins[4096];
+    size_t nl=0,nn,found=SIZE_MAX;int thumb=0;
+    size_t f=wj_syscall(im,159,&thumb);
+    if(f==SIZE_MAX || !thumb) return SIZE_MAX;
+    level[nl++]=f;
+    for(unsigned depth=0;depth<3 && nl;depth++,nl=nn) {
+        nn=0;
+        for(size_t i=0;i<nl;i++) {
+            size_t n=wj_fn_insns(im,level[i],ins,4096);
+            for(size_t j=0;j+4<n;j++) {
+                int kind;size_t to=wk_branch(im,ins[j],&kind);
+                if(kind==3 && to!=SIZE_MAX && nn<256) next[nn++]=to;
+                if(j<3) continue;
+                /* `r0=vp; bl vnode_rele; r0=vp; bl vnode_lock_spin`, then `cmp rX,#0`. */
+                unsigned v=wj_r0_from(wk_u16(im,ins[j]));
+                if(v==16 || v==0 || wj_r0_from(wk_u16(im,ins[j+2]))!=v) continue;
+                wk_branch(im,ins[j+1],&kind);
+                if(kind!=3 && wk_u16(im,ins[j+1])!=0xf3af) continue;
+                wk_branch(im,ins[j+3],&kind);
+                if(kind!=3) continue;
+                /* After `r0=vp; bl vnode_getwithref`, or `r0=vp; bl vnode_getparent; pvp=r0`. */
+                unsigned m;int before=0;
+                wk_branch(im,ins[j-1],&kind);
+                if(kind==3 && wj_r0_from(wk_u16(im,ins[j-2]))==v) before=1;
+                uint16_t h=wk_u16(im,ins[j-1]);
+                int saved=(wj_mov_lo(h,&m)!=16 && m==0) || ((h&0xffc0)==0x1c00 && !((h>>3)&7));
+                wk_branch(im,ins[j-2],&kind);
+                if(saved && kind==3 && wj_r0_from(wk_u16(im,ins[j-3]))==v) before=1;
+                if(!before) continue;
+                int crossref=0;
+                for(size_t k=j+4;k<n && k<j+9 && !crossref;k++) crossref=(wk_u16(im,ins[k])&0xf8ff)==0x2800;
+                if(!crossref) continue;
+                if(found!=SIZE_MAX && found!=ins[j+1]) return SIZE_MAX;
+                found=ins[j+1];
+            }
+        }
+        memcpy(level,next,nn*sizeof(*next));
+    }
+    return found;
+}
+/* dounmount: `pvp = vnode_getparent(vp); vnode_rele_internal(vp,0,0,0)` releases
+ * the covered vnode's reference: `mov r0,rV; bl; mov rP,r0`, then `movs r1|r2|r3,#0`
+ * and `mov r0,rV` in any order, then `bl`, which becomes `nop.w`. */
+static int wj_dounmount_vnode_rele(struct wk_image *im) {
+    if(im->xnu<1228) { kp_absent("iPhone OS 1 predates this dounmount path");return 0; }
+    static const unsigned char nopw[4]={0xaf,0xf3,0x00,0x80};
+    size_t site=SIZE_MAX;
+    struct wk_range code=im->modules[0].text;
+    for(size_t call=code.start+0x20;call+4<=code.end;call+=2) {
+        int kind;wk_branch(im,call,&kind);
+        int nopped=wk_u16(im,call)==0xf3af && wk_u16(im,call+2)==0x8000;
+        if(kind!=3 && !nopped) continue;
+        unsigned seen=0,v=16,m,d;size_t q=call;
+        /* Before iOS 7: `vnode_rele(vp)` (`mov r0,rV; bl`), then
+         * `mount_dropcrossref(mp, vp, 0)` (`mov r0,rM; mov r1,rV; movs r2,#0; bl`). */
+        if(wj_mov_lo(wk_u16(im,call-2),&m)==0 && wj_mov_lo(wk_u16(im,call+4),&d)==0) {
+            unsigned d2;
+            if(wj_mov_lo(wk_u16(im,call+6),&d2)==1 && d2==m && wk_u16(im,call+8)==0x2200) wk_branch(im,call+10,&kind);
+            /* iOS 4: `vnode_lock_spin(vp)` then the `ldr.w rX,[mp,#mnt_crossref]; cmp rX,#0` test. */
+            else if(d==m && (wk_u16(im,call+10)&0xfff0)==0xf8d0 && (wk_u16(im,call+14)&0xf8ff)==0x2800) wk_branch(im,call+6,&kind);
+            else kind=0;
+            if(kind==3) { seen=0xe;v=m;q=call-2; }
+        }
+        int plain=seen==0xe;
+        while(!plain && q>call-16) {
+            uint16_t h=wk_u16(im,q-2);
+            if(h==0x2100 || h==0x2200 || h==0x2300) seen|=1u<<(h>>8&3);
+            else if((h&0xf8ff)==0x2000 && h>=0x2400) {} /* zeroing a callee-saved register */
+            else if((d=wj_mov_lo(h,&m))==0) v=m;
+            else break;
+            q-=2;
+        }
+        if(seen!=0xe || v==16) continue;
+        /* `mov r0,rV; bl vnode_getparent; mov rP,r0` just before. */
+        if(wj_mov_lo(wk_u16(im,q-2),&m)==16 || m!=0) continue;
+        wk_branch(im,q-6,&kind);
+        if(kind!=3 || wj_mov_lo(wk_u16(im,q-8),&m)!=0 || m!=v) continue;
+        if(site!=SIZE_MAX) return kp_unsupported("Ambiguous dounmount covered-vnode release");
+        site=call;
+    }
+    if(site==SIZE_MAX && im->xnu<1878) site=wj_dounmount_legacy(im);
+    if(site==SIZE_MAX) return kp_unsupported("No validated dounmount covered-vnode release");
+    return wk_add(im,"dounmount covered-vnode vnode_rele",site,nopw,4);
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
@@ -1238,6 +1340,10 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_CSOPS:return wj_csops(im);
     case KP_VM_FAULT_CS:return wj_vm_fault_cs(im);
     case KP_SETUID:return wj_setuid(im);
+    case KP_DOUNMOUNT_VNODE_RELE:return wj_dounmount_vnode_rele(im);
+    case KP_APFS_SEALED_LIVEFS:
+        if(memmem(im->b,im->len,"root volume seal is broken",26)) return kp_unsupported("ARM32 sealed-volume panics have no finder");
+        kp_absent("This kernel has no sealed system volume");return 0;
     case KP_PERSONA:kp_absent("ARM32 kernels predate the root persona check");return 0;
     case KP_PROTOBOX:
         if(memmem(im->b,im->len,"(apply-protobox)",16)) return kp_unsupported("ARM32 protobox has no finder");

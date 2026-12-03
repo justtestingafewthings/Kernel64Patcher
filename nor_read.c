@@ -663,7 +663,7 @@ static int nor_cave(const struct wk_image *im,size_t need,size_t *out) {
     return found==1 ? 0 : -1;
 }
 static int wk_nor_read_bridge(const struct wk_image *im) {
-    if(im->subtype==12) return kp_unsupported("watchOS has no targeted NOR store");
+    if(im->subtype==12) { kp_absent("watchOS has no targeted NOR store");return 0; }
     if(im->xnu<1878) return nor_early_bridge(im);
     struct wk_module module;
     if(nor_class_module(im,&module,"AppleImage3NORAccessUserClient"))

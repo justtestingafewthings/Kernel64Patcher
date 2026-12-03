@@ -912,28 +912,38 @@ static int dj_lwvm_rw(struct kd_ctx *c) {
  * reference on the covered vnode, so unmounting over / does not panic (KPF). */
 static int dj_mov_x0(uint32_t w,unsigned *rn) { if((w&0xffe0ffff)!=0xaa0003e0) return 0; *rn=(w>>16)&31; return 1; }
 static int dj_dounmount_vnode_rele(struct kd_ctx *c) {
-    size_t site=KD_NONE;
+    size_t site=KD_NONE,strong=KD_NONE;int ambiguous=0,strong_ambiguous=0;
     for(size_t i=0;i<c->region_count;i++) {
         const struct kd_region *r=&c->regions[i];
         if(!r->executable) continue;
         size_t lo=r->off+0x100,hi=r->off+r->size;
-        for(size_t p=(lo+3)&~(size_t)3;p+0x420<=hi;p+=4) {
-            if(kd_word(c,p)!=0x52800001 || kd_word(c,p+4)!=0x52800002 || kd_word(c,p+8)!=0x52800003) continue;
-            unsigned rn,x;size_t call;
-            if(dj_mov_x0(kd_word(c,p-4),&rn)) call=p+12;
-            else if(dj_mov_x0(kd_word(c,p+12),&rn)) call=p+16;
-            else continue;
+        for(size_t call=(lo+3)&~(size_t)3;call+0x410<=hi;call+=4) {
+            /* vnode_rele_internal(vp,0,0,0): `mov w1|w2|w3,#0` and `mov x0,xV` in any order. */
+            unsigned rn=32,x,seen=0;
+            for(size_t q=call-16;q<call;q+=4) {
+                uint32_t w=kd_word(c,q);
+                if(w==0x52800001 || w==0x52800002 || w==0x52800003) seen|=1u<<(w&31);
+                else if(dj_mov_x0(w,&x)) rn=x;
+                else break;
+            }
+            if(seen!=0xe || rn==32) continue;
             uint32_t cw=kd_word(c,call);
             if(!da_bl(cw) && cw!=0xd503201f) continue;
-            if(!dj_mov_x0(kd_word(c,call+4),&x) || x!=rn || !da_bl(kd_word(c,call+8))) continue;
             /* pvp from `mov x0,xV; bl vnode_getparent; mov xP,x0` shortly before. */
-            unsigned parent=32;
+            unsigned parent=32;int getparent=0;
             for(size_t q=call-12;q>=call-0x80 && q>=lo;q-=4) {
                 uint32_t w=kd_word(c,q);
-                if((w&0xffffffe0)==0xaa0003e0 && da_bl(kd_word(c,q-4)) && dj_mov_x0(kd_word(c,q-8),&x)) { parent=w&31;break; }
+                if((w&0xffffffe0)==0xaa0003e0 && da_bl(kd_word(c,q-4)) && dj_mov_x0(kd_word(c,q-8),&x)) { parent=w&31;getparent=x==rn && call-q<=0x18;break; }
             }
+            /* `pvp = vnode_getparent(vp)` right before identifies dounmount on its own
+             * (iOS 7 follows the release with mount_dropcrossref instead). */
+            if(getparent) { if(strong!=KD_NONE && strong!=call) strong_ambiguous=1; strong=call; }
+            if(!dj_mov_x0(kd_word(c,call+4),&x) || x!=rn || !da_bl(kd_word(c,call+8))) continue;
             size_t lock=KD_NONE;
-            for(size_t q=call+4;q<call+0x400;q+=4) if(kd_word(c,q)==0x52800041 || kd_word(c,q)==0x321f03e1) { lock=q;break; }
+            for(size_t q=call+4;q<call+0x400;q+=4) {
+                uint32_t w=kd_word(c,q); /* mov w1|x1,#2 */
+                if(w==0x52800041 || w==0x321f03e1 || w==0xd2800041 || w==0xb27f03e1) { lock=q;break; }
+            }
             if(lock==KD_NONE) continue;
             size_t post;
             if(dj_mov_x0(kd_word(c,lock-4),&x) && da_bl(kd_word(c,lock+4))) post=lock+4;
@@ -941,10 +951,13 @@ static int dj_dounmount_vnode_rele(struct kd_ctx *c) {
             else continue;
             if(parent==32) parent=x;
             if(!dj_mov_x0(kd_word(c,post+4),&x) || x!=parent || !da_bl(kd_word(c,post+8))) continue;
-            if(site!=KD_NONE && site!=call) return kp_unsupported("Ambiguous dounmount covered-vnode release");
+            if(site!=KD_NONE && site!=call) ambiguous=1;
             site=call;
         }
     }
+    /* The full dounmount shape is from iOS 9.3 on; iOS 7-8 have only the getparent pairing. */
+    if(c->xnu<3248) { site=strong;ambiguous=strong_ambiguous; }
+    if(ambiguous) return kp_unsupported("Ambiguous dounmount covered-vnode release");
     if(site==KD_NONE) return kp_unsupported("No validated dounmount covered-vnode release");
     return kd_add_word(c,site,0xd503201f,"dounmount covered-vnode vnode_rele");
 }

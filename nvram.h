@@ -71,7 +71,9 @@ static int nv_validate(const struct nv_image *im,size_t start,size_t stride,int 
         if(!nv_raw_pointer(im,p)) {
             if(n<8) return 0;
             if(bits) {
-                if(nv_u64(im->buf+field)!=64 || (stride==24 && nv_u64(im->buf+field+8))) return 0;
+                /* The FullAccess sentinel is bit 5 on early iOS 14 (e.g. 18B92), bit 6 later. */
+                uint64_t full=nv_u64(im->buf+field);
+                if((full!=32 && full!=64) || (stride==24 && nv_u64(im->buf+field+8))) return 0;
             } else if(read_le32(im->buf+field)!=4 || read_le32(im->buf+field+4)!=1 ||
                       read_le32(im->buf+field+8)!=UINT32_MAX) return 0;
             *out=(struct nv_table){start,p,stride,n,bits};return 1;

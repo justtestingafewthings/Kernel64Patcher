@@ -775,24 +775,37 @@ static int dj_cs_invalid_page(struct kd_ctx *c) {
         const struct kd_region *r=&c->regions[i];
         if(!r->executable) continue;
         size_t lo=r->off,hi=r->off+r->size;
-        for(size_t p=(lo+0x80+3)&~(size_t)3;p+0x100<=hi;p+=4) {
+        for(size_t p=(lo+0xa0+3)&~(size_t)3;p+0x100<=hi;p+=4) {
             uint32_t orr=kd_word(c,p);
             if((orr&0xfffffc00)!=0x32080000 || (orr&31)!=((orr>>5)&31)) continue;
             unsigned f=orr&31;int sig=0;
             for(size_t q=p;q<p+0x100;q+=4) {
                 uint32_t a=kd_word(c,q),b=kd_word(c,q+4);
-                if((a==0x52800121 && (b==0x52800022 || b==0x320003e2)) || ((a==0x52800022 || a==0x320003e2) && b==0x52800121)) sig=1;
+                int one=b==0x52800022 || b==0x320003e2 || b==0xd2800022 || b==0xb24003e2; /* EXC_BAD_ACCESS */
+                if((a==0x52800121 && one) || (b==0x52800121 && (a==0x52800022 || a==0x320003e2))) sig=1;
+                /* iOS 7: psignal_internal(p, NULL, NULL, 0, SIGKILL). */
+                if(a==0x52800124 && !sig)
+                    for(size_t z=q-12;z<=q+12;z+=4) if(kd_word(c,z)==0x52800003) sig=2;
             }
             if(!sig) continue;
             /* CS_KILL: `tbnz wF,#9,orr` or `tbz wF,#9,skip` falling into it. */
-            size_t kill=KD_NONE,hard=KD_NONE;
-            for(size_t q=p-0x80;q<p;q+=4) {
-                uint32_t w=kd_word(c,q);
-                if(dj_cs_flag_test(w,9,f) && ((w&0x01000000)?kd_branch(c,q)==p:kd_branch(c,q)>p)) kill=q;
+            size_t kill=KD_NONE,hard=KD_NONE,any=KD_NONE;
+            /* iOS 9 branches to a block shortly before the store. */
+            for(size_t q=p-0xa0;q<p;q+=4) {
+                uint32_t w=kd_word(c,q);size_t t=kd_branch(c,q);
+                if(!dj_cs_flag_test(w,9,f) || t==KD_NONE) continue;
+                any=q;
+                if((w&0x01000000)?t>q && t<=p && p-t<=0x40:t>p) kill=q;
             }
+            /* iOS 7-8 `tbz wF,#9` jumps back to a no-kill block; TBZ and TBNZ alike
+             * are decided by testing wzr, so the last CS_KILL test is the one. */
+            if(kill==KD_NONE) kill=any;
             if(kill==KD_NONE) continue;
-            for(size_t q=kill-0x20;q<kill+0x40;q+=4)
+            for(size_t q=kill-0x20;q<p+0x40;q+=4)
                 if(q!=kill && dj_cs_flag_test(kd_word(c,q),8,f) && (kd_word(c,q)&0x01000000)) { hard=q;break; }
+            for(size_t q=p;q<p+0x40 && hard==KD_NONE;q+=4)
+                if(dj_cs_flag_test(kd_word(c,q),8,f)) hard=q;
+            if(sig==2 && hard==KD_NONE) continue;
             for(size_t s=0;s<2;s++) {
                 size_t q=s?hard:kill;
                 if(q==KD_NONE) continue;

@@ -1135,6 +1135,60 @@ static int wj_csops(struct wk_image *im) {
     return 0;
 }
 
+/* Register tested for `bit` by `tst.w rF,#(1<<bit)`, `lsls rD,rF,#(31-bit)`, or
+ * the `cmp rF,rF` written by a previous run; 16 if none. */
+static unsigned wj_flag_test(const struct wk_image *im,size_t p,unsigned bit) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    if((a&0xfbf0)==0xf010 && (b&0x8f00)==0x0f00 && wj_mimm(a,b)==1u<<bit) return a&15;
+    if((a&0xfff0)==0xebb0 && b==(0x0f00|(a&15))) return a&15;
+    if((a&0xffc0)==0x4280 && (a&7)==((a>>3)&7)) return a&7;
+    return wj_lsls(im,p,bit);
+}
+/* vm_fault_enter's inlined cs_invalid_page: `tst rF,#CS_KILL` guarding
+ * `orr rD,rF,#CS_KILLED` stored back to p_csflags, `tst rF,#CS_HARD`, and a
+ * SIGKILL (threadsignal(…,9,1) or psignal_internal(…,9)). Both tests become
+ * `cmp rF,rF`, which reads as "bit clear" to beq/bne and bmi/bpl alike. */
+static int wj_vm_fault_cs(struct wk_image *im) {
+    size_t edits[8],ne=0;
+    if(im->xnu<1228) { kp_absent("iPhone OS 1 has no code-signing page validation");return 0; }
+    for(size_t m=0;m<im->nmodules;m++) {
+        struct wk_range code=im->modules[m].text;
+        for(size_t p=code.start+0x80;p+0x100<=code.end;p+=2) {
+            uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+            /* CS_KILLED was 0x10000 before iOS 7. */
+            if((a&0xfbe0)!=0xf040 || (b&0x8000) || wj_mimm(a,b)!=(im->xnu<2423?0x10000u:0x1000000u)) continue;
+            unsigned f=a&15,d=(b>>8)&15,t,n;uint32_t off;int stored=0;
+            for(size_t q=p+4;q<p+0x18;q+=2) stored|=wj_ldr_imm(im,q,0xf8c0,&t,&n,&off) && t==d;
+            int sig=0;
+            for(size_t q=p;q<p+0x100;q+=2) {
+                uint16_t h=wk_u16(im,q);
+                sig|=h==0x2109 || h==0x2009 || h==0x2409; /* SIGKILL */
+            }
+            if(!stored || !sig) continue;
+            size_t kill=SIZE_MAX,hard[2],nh=0;
+            for(size_t q=p-0x80;q<p;q+=2) if(wj_flag_test(im,q,9)==f) kill=q;
+            if(kill==SIZE_MAX) continue;
+            /* Each path may test CS_HARD again. */
+            for(size_t q=kill+2;q<p+0x60 && nh<2;q+=2) if(wj_flag_test(im,q,8)==f) hard[nh++]=q;
+            if(!nh) continue;
+            if(ne+1+nh>sizeof(edits)/sizeof(*edits)) return kp_unsupported("Too many cs_invalid_page sites");
+            edits[ne++]=kill;
+            for(size_t i=0;i<nh;i++) edits[ne++]=hard[i];
+        }
+    }
+    if(!ne) return kp_unsupported("No validated inlined cs_invalid_page");
+    for(size_t i=0;i<ne;i++) {
+        size_t q=edits[i];unsigned r=wj_flag_test(im,q,9);
+        if(r==16) r=wj_flag_test(im,q,8);
+        unsigned char wide[4]={(unsigned char)(0xb0|r),0xeb,(unsigned char)r,(unsigned char)(0x0f)};
+        unsigned char narrow[2]={(unsigned char)(0x80|r<<3|r),0x42};
+        int w=wk_width(im,q)==4;
+        if(!w && r>7) return kp_unsupported("cs_invalid_page test register is not a low register");
+        if(wk_add(im,"cs_invalid_page CS_KILL/CS_HARD test",q,w?wide:narrow,w?4:2)) return -1;
+    }
+    return 0;
+}
+
 static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     switch(id) {
     case KP_TFP0:return wj_tfp0(im);
@@ -1145,6 +1199,7 @@ static int patch_arm32_jailbreak(struct wk_image *im,enum kp_id id) {
     case KP_LWVM_RW:return wj_lwvm_rw(im);
     case KP_NOSUID:return wj_nosuid(im);
     case KP_CSOPS:return wj_csops(im);
+    case KP_VM_FAULT_CS:return wj_vm_fault_cs(im);
     case KP_PROTOBOX:
         if(memmem(im->b,im->len,"(apply-protobox)",16)) return kp_unsupported("ARM32 protobox has no finder");
         kp_absent("This kernel has no Sandbox protobox");return 0;

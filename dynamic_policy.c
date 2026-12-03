@@ -101,9 +101,73 @@ static int dp_debugger(struct kd_ctx *c) {
     return 0;
 }
 
+#define DP_BTI_C 0xd503245fu
+/* Length of a `[bti c;] mov w0,#1; ret` stub at p, also matching the `mov w0,#0`
+ * written by a previous run; *mov receives the mov. 0 when there is none. */
+static size_t dp_stub(const struct kd_ctx *c,size_t p,size_t *mov) {
+    size_t q=p+(kd_word(c,p)==DP_BTI_C?4:0);
+    uint32_t w=kd_word(c,q);
+    if((!dp_one(w,0) && w!=0x52800000) || kd_word(c,q+4)!=0xd65f03c0) return 0;
+    if(mov) *mov=q;
+    return q-p+8;
+}
+/* Length of a `[bti c;] ldr x0,[x0,#n]; ret` accessor at p, or 0. */
+static size_t dp_accessor(const struct kd_ctx *c,size_t p) {
+    size_t q=p+(kd_word(c,p)==DP_BTI_C?4:0);
+    return (kd_word(c,q)&0xffc003ff)==0xf9400000 && kd_word(c,q+4)==0xd65f03c0 ? q-p+8 : 0;
+}
+static size_t dp_stub_before(const struct kd_ctx *c,size_t e) {
+    if(dp_stub(c,e-12,NULL)==12) return e-12;
+    return dp_stub(c,e-8,NULL)==8 ? e-8 : KD_NONE;
+}
+static int dp_targeted(const struct kd_ctx *c,size_t lo,size_t hi,size_t t) {
+    for(size_t q=lo;q<hi;q+=4) if(kd_branch(c,q)==t) return 1;
+    return 0;
+}
+static int dp_ends(uint32_t t) { return da_ret(t) || da_b(t) || da_bl(t) || (t&0xffe0001f)==0xd4200000; }
+/* iOS 12+ kern_cs.c keeps its predicates together: the cs_process_enforcement,
+ * cs_process_global_enforcement and cs_system_enforcement stubs, cs_valid (a
+ * CS_VALID bit test), the cs_require_lv and cs_system_require_lv stubs (with
+ * csproc_forced_lv between them on some builds), then `ldr x0,[x0,#n]; ret`
+ * accessors. Gives the `mov` of each enforcement and library-validation stub. */
+static int dp_cs_block(const struct kd_ctx *c,size_t cse[3],size_t lv[2]) {
+    int found=0;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+15)&~(size_t)3;p+0x240<=r->off+r->size;p+=4) {
+            size_t m[3],v=p,len,a=KD_NONE,first=KD_NONE,last,mv;
+            if(!dp_ends(kd_word(c,p-4)) || dp_stub_before(c,p)!=KD_NONE) continue;
+            unsigned n=0;
+            for(;n<3 && (len=dp_stub(c,v,&m[n]));n++) v+=len;
+            if(n<3) continue;
+            /* iOS 14+ follows them with cs_vm_supports_4k_translations, `mov w0,#0; ret`. */
+            if((len=dp_stub(c,v,&mv))) {
+                if(kd_word(c,mv)!=0x52800000 || dp_stub(c,v+len,NULL)) continue;
+                v+=len;
+            }
+            for(size_t q=v+8;q<v+0x200 && a==KD_NONE;q+=4)
+                if(da_ret(kd_word(c,q-4)) && (len=dp_accessor(c,q)) && dp_accessor(c,q+len)) a=q;
+            if(a==KD_NONE || (last=dp_stub_before(c,a))==KD_NONE || dp_targeted(c,v,a,last)) continue;
+            /* A stub no branch in the block reaches, after a return, branch or
+             * no-return call, is a function of its own rather than a tail of cs_valid. */
+            for(size_t q=last-8;q>v && first==KD_NONE;q-=4)
+                if((len=dp_stub(c,q,NULL)) && q+len<=last && !dp_targeted(c,v,a,q) && dp_ends(kd_word(c,q-4))) first=q;
+            if(first==KD_NONE) continue;
+            int test=0;
+            for(size_t q=v;q<first;q+=4) test|=(kd_word(c,q)&0xfef80000)==0x36000000; /* tb[n]z wN,#0 */
+            if(!test) continue;
+            if(found) return 0;
+            found=1;memcpy(cse,m,sizeof(m));
+            dp_stub(c,first,&lv[0]);dp_stub(c,last,&lv[1]);
+        }
+    }
+    return found;
+}
 /* Exported policy predicates are constant `mov w0,#1; ret` on these kernels. */
 static int dp_policy(struct kd_ctx *c,enum kp_id id) {
-    static const char *const cse[]={"_cs_enforcement",NULL};
+    static const char *const cse[]={"_cs_enforcement","_cs_process_enforcement","_cs_process_global_enforcement",
+                                    "_cs_system_enforcement",NULL};
     static const char *const lv[]={"_cs_require_lv","_cs_system_require_lv",NULL};
     const char *const *names=id==KP_CS_ENFORCEMENT?cse:lv;
     unsigned found=0,named=0;
@@ -113,14 +177,20 @@ static int dp_policy(struct kd_ctx *c,enum kp_id id) {
             named+=kd_string(c,names[i])!=KD_NONE;
             continue;
         }
-        uint32_t w=kd_word(c,p);
-        if((!dp_one(w,0) && w!=0x52800000) || kd_word(c,p+4)!=0xd65f03c0)
-            return kp_unsupported("Code-signing policy predicate is not a validated constant");
-        if(kd_add_word(c,p,0x52800000,names[i])) return -1;
+        size_t mov;
+        if(!dp_stub(c,p,&mov)) return kp_unsupported("Code-signing policy predicate is not a validated constant");
+        if(kd_add_word(c,mov,0x52800000,names[i])) return -1;
         found++;
     }
     if(found) return 0;
-    if(named) return kp_unsupported("Code-signing policy predicate has no unique symbol; stripped fallback is unavailable");
+    size_t enf[3],lvs[2];
+    if(c->xnu>=4903 && dp_cs_block(c,enf,lvs)) {
+        for(unsigned i=0;i<(id==KP_CS_ENFORCEMENT?3u:2u);i++)
+            if(id==KP_CS_ENFORCEMENT?kd_add_word(c,enf[i],0x52800000,"code-signing enforcement predicate"):
+                                     kd_add_word(c,lvs[i],0x52800000,"library-validation predicate")) return -1;
+        return 0;
+    }
+    if(named || c->xnu>=4903) return kp_unsupported("No unique code-signing predicate symbol or kern_cs.c predicate block");
     if(id==KP_LIBRARY_VALIDATION) { kp_absent("This kernel has no library-validation policy");return 0; }
     return kp_unsupported("No code-signing enforcement predicate");
 }

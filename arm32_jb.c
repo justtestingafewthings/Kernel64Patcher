@@ -1388,6 +1388,44 @@ static int wj_panic_guard(struct wk_image *im,const char *needle,const char *nam
     }
     return blocks;
 }
+/* APFS refuses a read/write update of the root volume when bit 14 of a flag
+ * query is set (`bl; lsls rN,rN,#17; bmi <diagnostic>`); the shift becomes
+ * `cmp rN,rN` so bmi is never taken. */
+static int wj_apfs_remount(struct wk_image *im) {
+    const char *label="APFS root-volume read/write remount guard";
+    size_t s=wk_string(im,"Updating mount to read/write mode is not allowed",1);
+    if(s==SIZE_MAX) {
+        if(memmem(im->b,im->len,"Updating mount to read/write mode is not allowed",48))
+            return kp_unsupported("Ambiguous APFS read/write remount diagnostic");
+        kp_absent("APFS read/write remount diagnostic is absent");return 0;
+    }
+    struct wk_refs refs=wk_refs_to(im,wk_va(im,s));
+    if(refs.overflow || refs.count!=1) return kp_unsupported("No unique APFS remount diagnostic reference");
+    size_t ref=refs.positions[0],block=ref,site=SIZE_MAX;
+    struct wk_range code=wk_code(im,ref);
+    while(block>code.start+4 && ref-block<0x20) {
+        size_t prev=wk_width(im,block-4)==4?block-4:block-2;int kind;
+        wk_branch(im,prev,&kind);
+        uint16_t h=wk_u16(im,prev);
+        if(kind==2 || (h&0xff00)==0xbd00 || h==0x4770) break;
+        block=prev;
+    }
+    size_t lo=block>code.start+0x1000?block-0x1000:code.start,hi=block+0x1000<code.end?block+0x1000:code.end;
+    for(size_t q=lo;q+4<=hi;q+=2) {
+        int kind,call;size_t to=wk_branch(im,q,&kind);
+        if(kind!=1 || to!=block) continue;
+        uint16_t b=wk_u16(im,q),t=wk_u16(im,q-2);
+        unsigned cond=wk_width(im,q)==2?(b>>8)&15:(b>>6)&15,r=t&7;
+        wk_branch(im,q-6,&call);
+        if(cond!=4 || call!=3 || r!=((t>>3)&7) || (t!=(0x0440|r<<3|r) && t!=(0x4280|r<<3|r))) continue;
+        if(site!=SIZE_MAX) return kp_unsupported("Ambiguous APFS remount flag test");
+        site=q-2;
+    }
+    if(site==SIZE_MAX) return kp_unsupported("APFS remount flag test was not found");
+    uint16_t self=0x4280|(wk_u16(im,site)&7)<<3|(wk_u16(im,site)&7);
+    unsigned char bytes[2]={(unsigned char)self,(unsigned char)(self>>8)};
+    return wk_add(im,label,site,bytes,2);
+}
 /* Low-register `mov rD,rM` (16-bit), or 16 if w is not one. */
 static unsigned wj_mov_lo(uint16_t w,unsigned *m) {
     if((w&0xff00)!=0x4600) return 16;

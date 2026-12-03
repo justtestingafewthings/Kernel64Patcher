@@ -792,6 +792,34 @@ static int wk_failure(struct wk_image *im,const char *anchor,const char *name,in
 #include "nor_read.c"
 #include "arm32_jb.c"
 
+/* APFS rejects a root mount unless current_proc() is kernproc:
+ * `cmp rA,rB; beq allowed`, then the diagnostic and EPERM. rA is compared
+ * with itself instead. */
+static int wk_apfs_mount_auth(struct wk_image *im) {
+    const char *label="APFS kernel-task mount authorization";
+    size_t s=wk_string(im,"%s:%d: not allowed to mount as root",1);
+    if(s==SIZE_MAX) { kp_absent("APFS kernel-task mount authorization diagnostic is absent");return 0; }
+    struct wk_refs refs=wk_refs_to(im,wk_va(im,s));
+    if(refs.overflow || refs.count!=1) return kp_unsupported("No unique APFS mount-authorization diagnostic reference");
+    size_t ref=refs.positions[0],site=SIZE_MAX;
+    for(size_t p=ref-20;p<ref;p+=2) {
+        int kind;size_t to=wk_branch(im,p,&kind);
+        uint16_t b=wk_u16(im,p),cmp=wk_u16(im,p-2);
+        unsigned cond=wk_width(im,p)==2?(b>>8)&15:(b>>6)&15;
+        if(kind!=1 || cond!=0 || to==SIZE_MAX || to<=ref || (cmp&0xffc0)!=0x4280) continue;
+        if(site!=SIZE_MAX) return kp_unsupported("Ambiguous APFS mount-authorization check");
+        site=p-2;
+    }
+    int eperm=0;
+    for(size_t p=ref+2;p<ref+12 && !eperm;p+=wk_width(im,p)) {
+        int kind;wk_branch(im,p,&kind);
+        if(kind==3) eperm=(wk_u16(im,p+4)&0xf8ff)==0x2001;
+    }
+    if(site==SIZE_MAX || !eperm) return kp_unsupported("APFS mount-authorization comparison was not found");
+    uint16_t cmp=wk_u16(im,site),self=(cmp&0xffc7)|(cmp&7)<<3;
+    unsigned char bytes[2]={(unsigned char)self,(unsigned char)(self>>8)};
+    return wk_add(im,label,site,bytes,2);
+}
 /* watchOS 8: after the table lookup, `rD = (proc == kernproc)` is built with
  * clz/lsrs #5, and a set KernelOnly bit (`lsls #29; bmi`) returns rD. */
 static int wk_nvram_modern(struct wk_image *im,const struct nv_table *t) {
@@ -990,11 +1018,8 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
             else if(im.xnu<8019) kp_absent("This XNU generation predates the targeted filesystem/signing guard");
             else rc=kp_unsupported("No validated ARM finder for this guard");
             break;
-        case KP_APFS_MOUNT_AUTH:case KP_APFS_REMOUNT:
-            if(!memmem(im.b,im.len,"com.apple.filesystems.apfs",26))
-                kp_absent("This kernel has no APFS");
-            else rc=kp_unsupported("No validated ARM APFS finder for this guard");
-            break;
+        case KP_APFS_MOUNT_AUTH:rc=wk_apfs_mount_auth(&im);break;
+        case KP_APFS_REMOUNT:rc=wj_apfs_remount(&im);break;
         case KP_STORAGE_KEYS:kp_absent("Legacy UID AES storage access targets ARM64 kernels");break;
         case KP_FAIRPLAY_VALIDATION:rc=wk_fairplay(&im);break;
         case KP_VM_MAP_PROTECTION:rc=wj_vm_map_wx(&im,KP_VM_MAP_PROTECTION);break;

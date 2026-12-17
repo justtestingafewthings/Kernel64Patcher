@@ -105,11 +105,15 @@ static int kp_unsupported(const char *reason) {
     kp.results[kp.active].reason=reason;
     return -1;
 }
-static void kp_fail_pending(void) {
-    for(unsigned i=0;i<KP_COUNT;i++) if((kp.selection&KP_BIT(i)) && kp.results[i].status==KP_PENDING) {
+/* Returns whether any selected patch was attempted. */
+static int kp_fail_pending(void) {
+    int attempted=0;
+    for(unsigned i=0;i<KP_COUNT;i++) if(kp.selection&KP_BIT(i)) {
+        if(kp.results[i].status!=KP_PENDING) { attempted=1;continue; }
         kp.results[i].status=KP_FAILED;
-        kp.results[i].reason="Kernel metadata validation failed before patch discovery";
+        kp.results[i].reason="not attempted";
     }
+    return attempted;
 }
 static int kp_add(size_t off,uint64_t address,const void *bytes,size_t size,
                   const char *name,int data) {
@@ -165,8 +169,8 @@ static void kp_list(FILE *stream) {
 static void kp_print(void) {
     for(unsigned i=0;i<KP_COUNT;i++) if(kp.selection&KP_BIT(i)) {
         const struct kp_result *r=&kp.results[i];
-        printf("%s: %s%s%s\n",kp_catalog[i].id,kp_status_name(r->status),
-               r->reason?"; ":"",r->reason?r->reason:"");
+        if(r->reason) printf("%s: %s (%s)\n",kp_catalog[i].id,kp_status_name(r->status),r->reason);
+        else printf("%s: %s\n",kp_catalog[i].id,kp_status_name(r->status));
     }
     for(size_t i=0;i<kp.count;i++) {
         const struct kp_edit *e=&kp.edits[i];

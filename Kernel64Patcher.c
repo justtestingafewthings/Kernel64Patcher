@@ -63,19 +63,24 @@ static int same_target(const char *a,const char *b) {
 }
 
 static void usage(const char *program) {
-    fprintf(stderr, "Usage: %s <kernel_in> <kernel_out> <args>\n", program);
-    fprintf(stderr, "\t-a\t\tPatch AMFI\n");
-    fprintf(stderr, "\t-f\t\tPatch AppleFirmwareUpdate img4 signature check\n");
-    fprintf(stderr, "\t-s\t\tPatch SPU firmware-validation failure\n");
-    fprintf(stderr, "\t-r\t\tPatch rootvp authentication panic (iOS 15+)\n");
-    fprintf(stderr, "\t-o\t\tPatch personalized root-hash authentication (iOS 15+)\n");
-    fprintf(stderr, "\t-p\t\tPatch AMFI local-signing-key panic (iOS 15+)\n");
-    fprintf(stderr, "\t-u\t\tPatch unencrypted data-volume panic guard\n");
-    fprintf(stderr, "\t-j\t\tApply every jailbreak patch validated for this kernel\n");
-    fprintf(stderr, "  --dry-run  Validate and report without writing output\n");
-    fprintf(stderr, "  --report <path>  Write a JSON patch report\n");
-    fprintf(stderr, "  --no-symbols  Discover patches without symbol-table assistance\n");
-    fprintf(stderr, "  --list-patches  List independent patch options\n");
+    static const char *const rows[][2]={
+        {"-a","Patch AMFI"},
+        {"-f","Patch AppleFirmwareUpdate img4 signature check"},
+        {"-s","Patch SPU firmware-validation failure"},
+        {"-r","Patch rootvp authentication panic (iOS 15+)"},
+        {"-o","Patch personalized root-hash authentication (iOS 15+)"},
+        {"-p","Patch AMFI local-signing-key panic (iOS 15+)"},
+        {"-u","Patch unencrypted data-volume panic guard"},
+        {"-j","Apply every jailbreak patch validated for this kernel"},
+        {"--dry-run","Validate and report without writing output"},
+        {"--report <path>","Write a JSON patch report"},
+        {"--no-symbols","Discover patches without symbol-table assistance"},
+        {"--list-patches","List independent patch options"},
+    };
+    fprintf(stderr, "Usage: %s <kernel_in> <kernel_out> <args>\n\nOptions:\n", program);
+    for(size_t i=0;i<sizeof(rows)/sizeof(rows[0]);i++)
+        fprintf(stderr, "  %-24s %s\n", rows[i][0], rows[i][1]);
+    fprintf(stderr, "\nIndividual patches:\n");
     kp_list(stderr);
 }
 
@@ -88,6 +93,7 @@ int main(int argc, char **argv) {
     const char *report = NULL;
     uint64_t selection = 0, explicit_selection = 0;
     struct stat in_stat, out_stat;
+    setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "--help")) { usage(argv[0]); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--list-patches")) { kp_list(stdout); return 0; }
     if (argc < 4) { usage(argv[0]); return 1; }
@@ -193,7 +199,7 @@ int main(int argc, char **argv) {
         if (patch_dynamic_kernel(image, image_len, kp.selection)) goto cleanup;
     } else {
         fprintf(stderr, "Expected a decompressed ARM or ARM64 Mach-O kernel.\n");
-        fprintf(stderr, "Unpack IMG4/IM4P containers first.\n");
+        fprintf(stderr, "Unpack it from its container first.\n");
         goto cleanup;
     }
     kp_print();
@@ -216,7 +222,7 @@ int main(int argc, char **argv) {
     result = 0;
 cleanup:
     if (fp) fclose(fp);
-    if(result) { kp_fail_pending();kp_print(); }
+    if(result && kp_fail_pending()) kp_print();
     if(report_allowed && kp_report(report,result==0)) {
         fprintf(stderr,"Cannot write JSON patch report.\n");result=1;
     }

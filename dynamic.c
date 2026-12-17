@@ -282,7 +282,7 @@ static int kd_init(struct kd_ctx *c,unsigned char *buf,size_t len) {
 
 static int patch_dynamic_kernel(unsigned char *buf,size_t len,uint64_t selection) {
     struct kd_ctx *c=calloc(1,sizeof(*c));
-    if(!c) return -1;
+    if(!c) { fprintf(stderr,"Out of memory.\n");return -1; }
     int result=-1;
     if(kd_init(c,buf,len)) { fprintf(stderr,"Cannot map ARM64 kernel code.\n");goto done; }
     result=0;

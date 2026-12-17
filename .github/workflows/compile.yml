@@ -1,0 +1,76 @@
+name: Compile Kernel64Patcher
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        arch:
+          - runner: ubuntu-22.04
+            name: x86_64
+          - runner: ubuntu-22.04-arm
+            name: aarch64
+
+    name: linux-${{ matrix.arch.name }}
+    runs-on: ${{ matrix.arch.runner }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compile
+        run: |
+          mkdir bin
+          gcc -O2 -static Kernel64Patcher.c -o bin/Kernel64Patcher
+
+      - name: Zip Kernel64Patcher
+        run: zip -r Kernel64Patcher_linux-${{ matrix.arch.name }}.zip bin/
+
+      - name: Update latest release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest -R ${{ github.repository }} >/dev/null 2>&1 ||
+            gh release create latest --title "Latest" --notes "" -R ${{ github.repository }} ||
+            gh release view latest -R ${{ github.repository }} >/dev/null
+
+          gh release upload latest \
+            Kernel64Patcher_linux-${{ matrix.arch.name }}.zip \
+            --clobber -R ${{ github.repository }}
+
+          gh release edit latest \
+            --title "Latest" \
+            --target ${{ github.sha }} -R ${{ github.repository }}
+
+  macos:
+    name: macos
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compile
+        run: |
+          mkdir bin
+          cc -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=10.13 Kernel64Patcher.c -o bin/Kernel64Patcher
+
+      - name: Zip Kernel64Patcher
+        run: zip -r Kernel64Patcher_macos.zip bin/
+
+      - name: Update latest release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest -R ${{ github.repository }} >/dev/null 2>&1 ||
+            gh release create latest --title "Latest" --notes "" -R ${{ github.repository }} ||
+            gh release view latest -R ${{ github.repository }} >/dev/null
+
+          gh release upload latest \
+            Kernel64Patcher_macos.zip \
+            --clobber -R ${{ github.repository }}

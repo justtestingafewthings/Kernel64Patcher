@@ -120,7 +120,7 @@ static int wk_header(struct wk_image *im,size_t off,int top) {
             if (!memcmp(im->b+q,"__text\0",7) && !memcmp(im->b+q+16,"__TEXT\0",7)) module.text=(struct wk_range){at,at+length};
             if (top && !memcmp(im->b+q,"__text\0",7) && !memcmp(im->b+q+16,"__PRELINK",9))
                 im->prelink=(struct wk_range){at,at+length};
-            if (!memcmp(im->b+q,"__cstring\0",10)) module.strings=(struct wk_range){at,at+length};
+            if (!memcmp(im->b+q,"__cstring\0",10) && !memcmp(im->b+q+16,"__TEXT\0",7)) module.strings=(struct wk_range){at,at+length};
         }
         p+=size;
     }
@@ -273,6 +273,16 @@ static size_t wk_string(const struct wk_image *im,const char *needle,int contain
     }
     return found;
 }
+/* DEVELOPMENT kernels also parse some AMFI boot-arg names in XNU itself. */
+static size_t wk_amfi_string(const struct wk_image *im,const char *name) {
+    size_t s=wk_string(im,name,0),n=strlen(name)+1,found=SIZE_MAX;
+    if(s!=SIZE_MAX) return s;
+    for(size_t p=0;p+n<=im->len;p++) if(!memcmp(im->b+p,name,n) && !wk_in(im->modules[0].strings,p,n)) {
+        if(found!=SIZE_MAX) return SIZE_MAX;
+        found=p;
+    }
+    return found;
+}
 static int wk_unique(struct wk_refs r,size_t *p) {
     if (r.overflow || r.count!=1) return -1;
     *p=r.positions[0]; return 0;
@@ -285,7 +295,7 @@ static int wk_arm_beq(const struct wk_image *im,size_t p,size_t *target);
 static int wk_arm_bne(const struct wk_image *im,size_t p,size_t *target);
 static int wk_arm_nop(uint32_t w);
 static int wk_amfi_bootarg(struct wk_image *im,const char *name,const char *label) {
-    size_t s=wk_string(im,name,0),ref;
+    size_t s=wk_amfi_string(im,name),ref;
     if(s==SIZE_MAX) return kp_unsupported("The AMFI boot-arg string is missing or ambiguous");
     if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) {
         /* ARMv6 kernels build AMFI in ARM mode: `mov rX,#1; str|strb rX,[..]` after
@@ -345,7 +355,7 @@ static int wk_amfi_bootarg(struct wk_image *im,const char *name,const char *labe
 }
 static int wk_cs_enforcement_bootarg(struct wk_image *im) {
     if(im->xnu<1228) { kp_absent("iPhone OS 1 has no code-signing enforcement");return 0; }
-    if(wk_string(im,"cs_enforcement_disable",0)==SIZE_MAX) return kp_unsupported("No symbols and no cs_enforcement_disable boot-arg");
+    if(wk_amfi_string(im,"cs_enforcement_disable")==SIZE_MAX) return kp_unsupported("No symbols and no cs_enforcement_disable boot-arg");
     return wk_amfi_bootarg(im,"cs_enforcement_disable","AMFI cs_enforcement_disable boot-arg");
 }
 static int wk_policy(struct wk_image *im,enum kp_id id) {

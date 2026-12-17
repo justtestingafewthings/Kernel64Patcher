@@ -50,15 +50,33 @@ jobs:
 
   macos:
     name: macos
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
+    env:
+      SDK_URL: https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz
+      SDK_SHA256: cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4
 
     steps:
       - uses: actions/checkout@v7
 
-      - name: Compile
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang lld llvm
+
+      - name: Fetch macOS SDK
         run: |
+          curl -fsSL -o sdk.tar.xz "$SDK_URL"
+          echo "$SDK_SHA256  sdk.tar.xz" | sha256sum -c -
+          tar -xf sdk.tar.xz
+
+      - name: Cross-compile
+        run: |
+          llvm=$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)
+          for target in x86_64-apple-macos10.11 arm64-apple-macos11.0; do
+            CC="$llvm/clang -target $target -isysroot $PWD/MacOSX11.3.sdk -fuse-ld=lld"
+            $CC -O2 Kernel64Patcher.c -o Kernel64Patcher
+            mv Kernel64Patcher Kernel64Patcher.${target%%-*}
+          done
           mkdir bin
-          cc -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=10.13 Kernel64Patcher.c -o bin/Kernel64Patcher
+          $llvm/llvm-lipo -create Kernel64Patcher.x86_64 Kernel64Patcher.arm64 -output bin/Kernel64Patcher
 
       - name: Zip Kernel64Patcher
         run: zip -r Kernel64Patcher_macos.zip bin/

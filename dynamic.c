@@ -307,7 +307,7 @@ static int patch_dynamic_kernel(unsigned char *buf,size_t len,uint64_t selection
         else if(id==KP_AMFI_GET_OUT_OF_MY_WAY) rc=dp_amfi_get_out_of_my_way(c);
         else if(id==KP_IOMFB_AP_BICS) rc=dp_iomfb_ap_bics(c);
         else if(id>=KP_TFP0) rc=patch_jailbreak(c,(enum kp_id)id);
-        else if(id==KP_NAND_PRESERVE || id==KP_NOR_READ_BRIDGE || id==KP_PPN_POOLS) {
+        else if(id==KP_NAND_PRESERVE || id==KP_NOR_READ_BRIDGE || id==KP_PPN_POOLS || id==KP_PPN_REFORMAT) {
             kp_absent("This patch targets the NAND and NOR stores of ARM32 devices");rc=0;
         }
         else rc=kp_unsupported("This policy finder currently supports ARM32 kernels only");

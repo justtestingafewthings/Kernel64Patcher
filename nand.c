@@ -725,3 +725,50 @@ static int wk_nand_preserve(struct wk_image *im) {
     int result=np_preserve(im);
     free(np_cfg.nodes);memset(&np_cfg,0,sizeof(np_cfg));return result;
 }
+
+/* nand-enable-reformat only covers WMR_Start's no-signature result, not a too-new signature. */
+#define PR_UNSUPPORTED 0x20000005u
+#define PR_UNFORMATTED 0x20000001u
+static size_t pr_literal(const struct wk_image *im,size_t p,unsigned *rd) {
+    uint16_t h=wk_u16(im,p);
+    if((h&0xf800)!=0x4800) return SIZE_MAX;
+    size_t q=wk_off(im,((wk_va(im,p)+4)&~3u)+(h&255)*4);
+    if(q==SIZE_MAX || q+4>im->len) return SIZE_MAX;
+    *rd=(h>>8)&7;return q;
+}
+static int wk_ppn_reformat(struct wk_image *im) {
+    struct np_function f={0};size_t ref,site=SIZE_MAX,p;unsigned rd;
+    int r=np_reference(im,"[NAND] %s:%d Device version %d unsupported",&f,&ref,1);
+    if(r==1) { kp_absent("This kernel's PPN driver has no NAND signature version check");return 0; }
+    if(r || f.arm) return kp_unsupported("PPN signature version check is unresolved");
+    p=ref;
+    for(int n=0;n<8 && p<f.end;n++,p+=wk_width(im,p)) {
+        struct np_call c;
+        if(np_call_at(im,p,0,&c)) { site=p+c.width;break; }
+    }
+    if(site==SIZE_MAX) return kp_unsupported("PPN signature version diagnostic call not found");
+    size_t lit=pr_literal(im,site,&rd);int kind;
+    (void)wk_branch(im,site+2,&kind);
+    if(lit==SIZE_MAX || rd || kind!=2) return kp_unsupported("PPN signature version result load not found");
+    uint32_t v=read_le32(im->b+lit);
+    if(v==PR_UNFORMATTED) {
+        kp.results[kp.active].status=KP_ALREADY;
+        kp.results[kp.active].reason="PPN signature version failure already returns no signature";
+        return 0;
+    }
+    if(v!=PR_UNSUPPORTED) return kp_unsupported("PPN signature version result is not 0x20000005");
+    size_t want=SIZE_MAX;
+    for(p=f.start;p<f.end;p+=wk_width(im,p)) {
+        size_t q=p==site?SIZE_MAX:pr_literal(im,p,&rd);
+        if(q==SIZE_MAX || rd || read_le32(im->b+q)!=PR_UNFORMATTED) continue;
+        if(want!=SIZE_MAX && want!=q) return kp_unsupported("WMR_Start no-signature result is ambiguous");
+        want=q;
+    }
+    if(want==SIZE_MAX) return kp_unsupported("WMR_Start no-signature result literal not found");
+    uint32_t base=(wk_va(im,site)+4)&~3u,to=wk_va(im,want);
+    if(to<base || (to-base)&3 || (to-base)/4>255)
+        return kp_unsupported("WMR_Start no-signature literal is out of reach");
+    uint16_t h=(uint16_t)(0x4800|(to-base)/4);
+    const unsigned char b[2]={(unsigned char)h,(unsigned char)(h>>8)};
+    return kp_add(site,wk_va(im,site),b,2,"Treat a too-new PPN NAND signature as unformatted media",0);
+}

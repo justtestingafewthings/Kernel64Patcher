@@ -61,6 +61,7 @@ Flags can be combined:
 - `--lwvm-rw`: Point LightweightVolumeManager's `PE_i_can_has_kernel_configuration` import at a return-all-ones gadget, so the system partition stays writable (iOS 9.3.2+, watchOS 2.2+). Needs the kernel symbol.
 - `--nand-preserve`: Reject automatic NAND epoch/signature migration and formatting when booting SSH ramdisks. On A5/A6 PPN NAND, the kernel ignores the `nand-enable-reformat` boot-arg.
 - `--ppn-pools`: Let an iOS 5 iPhone 4S kernelcache use the single-CE PPN NAND of late units, whose partition table is major version 1 with pool partitions; also matches the iOS 5 kernels of iPad 2 and iPad 3. `IOFlashStorage` accepts PTAB major 0 and 1 and sizes a pool partition by its own width, the PPN FTL's whole-device personality (`AppleSwissPPNFTL`, or `ApplePPNFTL` on the iPad2,1-2,3 models of iPad 2) gets its own `IOMatchCategory`, and `AppleIOPFMI` skips an FMI bus with no chip on wake. Refuses unless every site matches once; an already patched kernel is refused.
+- `--ppn-reformat`: Let an iOS 4 kernelcache format PPN NAND whose signature is newer than its driver accepts (late iPhone 4 CDMA units that ran iOS 5+). `WMR_Start` reports the NAND as unformatted, so `nand-enable-reformat` formats it.
 - `--dry-run`: Report changes without writing a kernel.
 - `--report <path>`: Write a JSON report with patch status, file offsets, virtual addresses and original/replacement bytes.
 - `--no-symbols`: Disable symbol-table assistance during discovery.

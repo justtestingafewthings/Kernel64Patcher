@@ -1086,6 +1086,7 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
         case KP_LEGACY_CS_VALIDATION:rc=wk_legacy_cs_validation(&im);break;
         case KP_NAND_PRESERVE:rc=wk_nand_preserve(&im);break;
         case KP_PPN_POOLS:rc=wk_ppn_pools(&im);break;
+        case KP_PPN_REFORMAT:rc=wk_ppn_reformat(&im);break;
         case KP_NOR_READ_BRIDGE:rc=wk_nor_read_bridge(&im);break;
         case KP_NVRAM_KERNEL_ONLY:rc=wk_nvram(&im);break;
         case KP_DEBUGGER:rc=wk_debugger(&im);break;

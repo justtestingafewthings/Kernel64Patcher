@@ -592,6 +592,19 @@ static size_t wj_sandbox_ops(const struct wk_image *im,int *present) {
     *present=memmem(im->b,im->len,full,strlen(full))!=NULL;
     return wj_policy_ops(im,full,legacy?"":"Sandbox",&ambiguous);
 }
+/* iPhone OS 3: the execve hook's container kill becomes `movs rN,#0; b` to the CBZ target, which expects rN zero. */
+static int wj_sandbox_container_kill(struct wk_image *im) {
+    size_t s=wk_string(im,"outside of container && !i_can_has_debugger",0),ref;
+    if(s==SIZE_MAX) return 0;
+    if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) return kp_unsupported("No unique Sandbox container kill message reference");
+    int kind;size_t br=ref-2,to=wk_branch(im,br,&kind);
+    uint16_t h=wk_u16(im,br);
+    if((h&0xfd00)!=0xb100 || kind!=1 || to==SIZE_MAX || to<=ref+2 || to-ref>=0x40) return kp_unsupported("No CBZ before the Sandbox container kill");
+    uint16_t mov=(uint16_t)(0x2000|((h&7)<<8));
+    unsigned char m[2]={(unsigned char)mov,(unsigned char)(mov>>8)};
+    if(wk_add(im,"Sandbox execve container kill",ref,m,2)) return -1;
+    return wk_b(im,"Sandbox execve container kill",ref+2,to);
+}
 static int wj_sandbox(struct wk_image *im) {
     int present;size_t ops=wj_sandbox_ops(im,&present);
     if(!present) { kp_absent("This kernel has no Sandbox policy");return 0; }
@@ -600,7 +613,8 @@ static int wj_sandbox(struct wk_image *im) {
     if(!wj_code(im,wk_off(im,execve&~1u))) return kp_unsupported("Sandbox mac_policy_ops layout is not the validated one");
     int hooked=wj_retarget_hooks(im,ops,jb_sandbox_hooks,sizeof(jb_sandbox_hooks)/sizeof(*jb_sandbox_hooks),"Sandbox mac_policy_ops check hook");
     if(hooked<0) return -1;
-    return hooked>=8?0:kp_unsupported("Too few Sandbox check hooks in mac_policy_ops");
+    if(hooked<8) return kp_unsupported("Too few Sandbox check hooks in mac_policy_ops");
+    return wj_sandbox_container_kill(im);
 }
 /* AMFI fills its mac_policy_ops at start: `str rHook,[rOps,#index*4]` with
  * rHook from MOVW/MOVT (+ADD pc) or a literal load. Returns the hook for

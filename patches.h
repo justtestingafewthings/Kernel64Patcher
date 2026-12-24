@@ -14,7 +14,8 @@ enum kp_id {
     KP_AMFI_GET_OUT_OF_MY_WAY, KP_IOMFB_AP_BICS, KP_TFP0, KP_TASK_CONVERSION,
     KP_CONVERT_PORT_TO_MAP, KP_ROOTFS_REMOUNT, KP_SANDBOX, KP_VM_FAULT_CS,
     KP_APFS_ROOT_SNAPSHOT, KP_TFP_ANYONE, KP_GET_TASK_ALLOW, KP_LWVM_RW,
-    KP_VM_MAP_ENTER, KP_DOUNMOUNT_VNODE_RELE, KP_NOSUID, KP_APFS_SEALED_LIVEFS, KP_CSOPS, KP_PROTOBOX, KP_PERSONA, KP_PLATFORM_BINARY, KP_SETUID, KP_COUNT
+    KP_VM_MAP_ENTER, KP_DOUNMOUNT_VNODE_RELE, KP_NOSUID, KP_APFS_SEALED_LIVEFS, KP_CSOPS, KP_PROTOBOX, KP_PERSONA, KP_PLATFORM_BINARY, KP_SETUID,
+    KP_IMG4_FIRMWARE, KP_CRYPTEX, KP_AKS_ERRORS, KP_KEYBAG_IDENTITY, KP_BIOMETRIC_SEP, KP_SEP_FAILURES, KP_COUNT
 };
 struct kp_descriptor { const char *id, *description; };
 static const struct kp_descriptor kp_catalog[KP_COUNT] = {
@@ -36,7 +37,7 @@ static const struct kp_descriptor kp_catalog[KP_COUNT] = {
     {"vm-map-protection", "vm_map_protect W^X execute strip"},
     {"amfi-vnode-validation", "legacy AMFI vnode-signature validation"},
     {"legacy-cs-validation", "legacy code-signature result path"},
-    {"nand-preserve", "Reject automatic NAND migration and formatting during ramdisk boot"},
+    {"nand-preserve", "Stop the kernel from migrating or formatting the NAND"},
     {"ppn-pools", "iOS 5 support for PPN NAND pool partitions (late iPhone 4S, iPad 2, iPad 3)"},
     {"ppn-reformat", "Let nand-enable-reformat format PPN NAND whose signature is newer than the driver"},
     {"storage-keys", "Legacy ARM64 UID AES and ART storage access"},
@@ -63,7 +64,13 @@ static const struct kp_descriptor kp_catalog[KP_COUNT] = {
     {"protobox", "Install no Sandbox syscall filter masks, so protobox never filters syscalls (iOS 15.7+)"},
     {"persona", "Let non-root callers spawn with a uid or gid 0 persona (iOS 17.6+)"},
     {"platform-binary", "Mark every executed process as a platform binary (AMFI execve hook)"},
-    {"setuid", "Honour setuid/setgid bits at exec even on nosuid mounts"}
+    {"setuid", "Honour setuid/setgid bits at exec even on nosuid mounts"},
+    {"img4-firmware", "Load coprocessor firmware that fails AppleImage4 authentication (iOS 14+)"},
+    {"cryptex", "Accept cryptexes whose IMG4 manifest does not match the device (iOS 15+)"},
+    {"aks-errors", "Report failed AppleKeyStore requests as successful"},
+    {"keybag-identity", "Ignore a failed AppleKeyStore identity load (iOS 16+)"},
+    {"biometric-sep", "Stop the Touch ID and Face ID SEP channel from starting (iOS 13, 15+)"},
+    {"sep-failures", "Keep running when the SEP fails or never answers (iOS 11-13)"}
 };
 enum kp_status { KP_PENDING, KP_PLANNED, KP_ALREADY, KP_ABSENT, KP_UNSUPPORTED, KP_FAILED };
 struct kp_result { enum kp_status status; const char *reason; size_t matches, changes; };

@@ -936,6 +936,7 @@ static int pp_patch_kernel(const struct pp_image *im) {
 }
 
 static int wk_ppn_pools(struct wk_image *wim) {
+    if(wim->xnu!=1878) { kp_absent("This patch targets iOS 5 kernels");return 0; }
     uint8_t *copy=malloc(wim->len);
     if(!copy) return kp_unsupported("Out of memory");
     memcpy(copy,wim->b,wim->len);

@@ -131,7 +131,7 @@ static int dp_ends(uint32_t t) { return da_ret(t) || da_b(t) || da_bl(t) || (t&0
  * csproc_forced_lv between them on some builds), then `ldr x0,[x0,#n]; ret`
  * accessors. Gives the `mov` of each enforcement and library-validation stub. */
 static int dp_cs_block(const struct kd_ctx *c,size_t cse[3],size_t lv[2]) {
-    int found=0;
+    int found=0;size_t gap=0;
     for(size_t i=0;i<c->region_count;i++) {
         const struct kd_region *r=&c->regions[i];
         if(!r->executable) continue;
@@ -157,8 +157,10 @@ static int dp_cs_block(const struct kd_ctx *c,size_t cse[3],size_t lv[2]) {
             int test=0;
             for(size_t q=v;q<first;q+=4) test|=(kd_word(c,q)&0xfef80000)==0x36000000; /* tb[n]z wN,#0 */
             if(!test) continue;
-            if(found) return 0;
-            found=1;memcpy(cse,m,sizeof(m));
+            /* Other modules have similar runs of stubs; kern_cs.c's block is the tightest. */
+            if(found && first-v==gap) return 0;
+            if(found && first-v>gap) continue;
+            found=1;gap=first-v;memcpy(cse,m,sizeof(m));
             dp_stub(c,first,&lv[0]);dp_stub(c,last,&lv[1]);
         }
     }

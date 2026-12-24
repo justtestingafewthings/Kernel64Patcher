@@ -294,7 +294,34 @@ static void wk_arm_references(struct wk_refs *out,const struct wk_image *im,uint
 static int wk_arm_beq(const struct wk_image *im,size_t p,size_t *target);
 static int wk_arm_bne(const struct wk_image *im,size_t p,size_t *target);
 static int wk_arm_nop(uint32_t w);
-static int wk_amfi_bootarg(struct wk_image *im,const char *name,const char *label) {
+/* Release kernels parse AMFI's boot-args only `if (PE_i_can_has_debugger(0))`,
+ * which is false on a normal boot, so the branch over the parse goes too. */
+static int wk_amfi_debugger_gate(struct wk_image *im,const char *label,size_t ref,size_t store) {
+    static const unsigned char nop[4]={0x00,0xbf,0x00,0xbf};
+    size_t debugger=wk_symbol(im,"_PE_i_can_has_debugger"),start=wk_function(im,ref),gate=SIZE_MAX;
+    size_t literal[8]; for(size_t i=0;i<8;i++) literal[i]=SIZE_MAX;
+    if(start==SIZE_MAX) return kp_unsupported("Cannot find the function that parses the AMFI boot-args");
+    for(size_t p=start;p<ref;p+=wk_width(im,p)) {
+        uint16_t h=wk_u16(im,p);
+        if((h&0xf800)==0x4800) {
+            size_t q=wk_off(im,((wk_va(im,p)+4)&~3u)+(h&255)*4);
+            literal[(h>>8)&7]=q!=SIZE_MAX && im->len-q>=4 ? wk_off(im,read_le32(im->b+q)&~1u) : SIZE_MAX;
+        }
+        int kind;size_t callee=SIZE_MAX,to=wk_branch(im,p,&kind);
+        if(kind==3) callee=wk_resolve(im,to);
+        else if((h&0xffc7)==0x4780) callee=literal[(h>>3)&7];
+        else continue;
+        if(callee==SIZE_MAX || (debugger!=SIZE_MAX && callee!=debugger)) continue;
+        size_t q=p+wk_width(im,p);
+        if(wk_u16(im,q)==0x2800) q+=2;
+        else if((wk_u16(im,q)&0xfd07)!=0xb100) continue;
+        size_t t=wk_branch(im,q,&kind);
+        if(wk_u16(im,q)==0xbf00 || (kind==1 && t!=SIZE_MAX && t>=store)) gate=q;
+    }
+    if(gate==SIZE_MAX) return 0;
+    return wk_add(im,label,gate,nop,wk_width(im,gate));
+}
+static int wk_amfi_bootarg(struct wk_image *im,const char *name,const char *label,struct wk_range module) {
     size_t s=wk_amfi_string(im,name),ref;
     if(s==SIZE_MAX) return kp_unsupported("The AMFI boot-arg string is missing or ambiguous");
     if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) {
@@ -326,17 +353,20 @@ static int wk_amfi_bootarg(struct wk_image *im,const char *name,const char *labe
         return hits?0:kp_unsupported("No ARM branch skips the AMFI boot-arg flag store");
     }
     struct wk_range code=wk_code(im,ref);
+    if(module.end && !wk_in(module,ref,2)) return kp_unsupported("The AMFI boot-arg is parsed by another kext");
     size_t store=SIZE_MAX;
-    /* `movs rX,#1` then, within three instructions, `str|strb rX,[rN,#imm]`. */
+    /* `movs rX,#1` then, within three instructions, `str|strb{.w} rX,[rN,#imm]`. */
     for(size_t q=ref;q<ref+0x30 && q+4<=code.end && store==SIZE_MAX;q+=wk_width(im,q)) {
         uint16_t h=wk_u16(im,q);
         if((h&0xf8ff)!=0x2001) continue;
         for(size_t x=q+2,i=0;i<3 && store==SIZE_MAX;i++,x+=wk_width(im,x)) {
             uint16_t n=wk_u16(im,x);
             if(((n&0xf800)==0x6000 || (n&0xf800)==0x7000) && (n&7)==((h>>8)&7)) store=x+2;
+            else if(((n&0xfff0)==0xf8c0 || (n&0xfff0)==0xf880) && (wk_u16(im,x+2)>>12)==((h>>8)&7)) store=x+4;
         }
     }
     if(store==SIZE_MAX) return kp_unsupported("No flag store after the AMFI boot-arg parse");
+    if(wk_amfi_debugger_gate(im,label,ref,store)) return -1;
     const unsigned char nop[2]={0x00,0xbf};
     size_t skips=0,done=0;
     for(size_t q=ref;q<store;q+=wk_width(im,q)) {
@@ -356,7 +386,7 @@ static int wk_amfi_bootarg(struct wk_image *im,const char *name,const char *labe
 static int wk_cs_enforcement_bootarg(struct wk_image *im) {
     if(im->xnu<1228) { kp_absent("iPhone OS 1 has no code-signing enforcement");return 0; }
     if(wk_amfi_string(im,"cs_enforcement_disable")==SIZE_MAX) return kp_unsupported("No symbols and no cs_enforcement_disable boot-arg");
-    return wk_amfi_bootarg(im,"cs_enforcement_disable","AMFI cs_enforcement_disable boot-arg");
+    return wk_amfi_bootarg(im,"cs_enforcement_disable","AMFI cs_enforcement_disable boot-arg",(struct wk_range){0,0});
 }
 static int wk_policy(struct wk_image *im,enum kp_id id) {
     static const char *const names[]={"_cs_enforcement","_cs_process_enforcement","_cs_process_global_enforcement","_cs_system_enforcement","_cs_require_lv","_cs_system_require_lv"};
@@ -536,6 +566,31 @@ static int wk_amfi_vnode_validation(struct wk_image *im) {
             patched[patches++]=p;
         }
     }
+    if(!originals && !patches) {
+        /* Other ARM builds differ only in literal-pool distances. */
+        static const unsigned char tail[]={
+            0x33,0xff,0x2f,0xe1,0x00,0x00,0x50,0xe3,0x00,0x00,0x00,0x0a,
+            0x00,0x40,0xa0,0xe3,0x04,0x00,0xa0,0xe1,0x90,0x80,0xbd,0xe8
+        };
+        static const unsigned char yes[4]={1,0x40,0xa0,0xe3};
+        static const char *const names[]={"AMFI vnode validation #1","AMFI vnode validation #2"};
+        size_t sites[2];unsigned count=0;
+        for(size_t p=im->prelink.start+0x28;p+8+sizeof tail<=im->prelink.end;p+=4) {
+            const unsigned char *b=im->b+p;
+            if(memcmp(b,"\x13\x20\xa0\xe3",4) || (read_le32(b+4)&0xfffff000)!=0xe59f3000 ||
+               memcmp(b+8,tail,12) || (b[20]!=0 && b[20]!=1) || memcmp(b+21,tail+13,11)) continue;
+            int length=0;
+            for(size_t q=p-0x28;q<p;q+=4) length|=read_le32(im->b+q)==0xe3530014;
+            if(!length) continue;
+            if(count==expected) return kp_unsupported("AMFI vnode-validation signature is ambiguous");
+            sites[count++]=p+20;
+        }
+        if(count==expected) {
+            for(unsigned i=0;i<count;i++) if(kp_add(sites[i],wk_va(im,sites[i]),yes,4,names[i],0)) return -1;
+            return 0;
+        }
+        if(count) return kp_unsupported("AMFI vnode-validation signatures are missing or partially patched");
+    }
     if(!originals && !patches && im->xnu==1357) {
         /* Other iPhone OS 3 builds: Thumb-2 `movs r2,#19; ldr r3,=memcmp; blx r3;
          * cbz r0,found; movs r4,#0; mov r0,r4` after the 20-byte length check. */
@@ -573,7 +628,7 @@ static int wk_legacy_cs_validation(struct wk_image *im) {
     static const unsigned char ios3_before[]={
         0x53,0x40,0x1c,0x43,0xa8,0x42,0xf7,0xd9,0x00,0x2c,0x00,0xd0,0xff,0x24,0x30,0x1c,
         0x51,0x46,0x09,0x4b,0x98,0x47,0x12,0xb0,0x20,0x1c,0x1c,0xbc,0x90,0x46,0x9a,0x46,
-        0xa3,0x46,0xf0,0xbd,0x10,0x51,0x43,0xc0,0xa5,0x39,0x43,0xc0,0xf4,0x4e,0x43,0xc0
+        0xa3,0x46,0xf0,0xbd
     };
     unsigned char after[sizeof(before)],ios3_after[sizeof(ios3_before)];
     memcpy(after,before,sizeof(after));after[12]=0;
@@ -622,6 +677,81 @@ static int wk_legacy_cs_validation(struct wk_image *im) {
     size_t success_length=im->xnu==1228?sizeof(success_arm):sizeof(success_thumb);
     return kp_add(p+12,wk_va(im,p+12),success,success_length,"Legacy code-signature result",0);
 }
+/* iOS 9 allows an unsigned binary only without _cs_enforcement and with
+ * PE_i_can_has_debugger, so drop both branches to the kill. */
+static int wk_amfi_unsigned_ios9(struct wk_image *im,size_t ref) {
+    static const unsigned char nop[4]={0x00,0xbf,0x00,0xbf};
+    unsigned hits=0;
+    for(size_t p=ref-0x40;p<ref;p+=2) {
+        int kind;size_t after=p+wk_width(im,p),to;
+        (void)wk_branch(im,p,&kind);
+        if(kind!=3) continue;
+        size_t q=after;if(wk_u16(im,q)==0x2800) q+=2;
+        to=wk_branch(im,q,&kind);
+        if(wk_u16(im,q)!=0xbf00 && (kind!=1 || to==SIZE_MAX || to>ref || ref-to>4)) continue;
+        if(wk_add(im,"AMFI unsigned binary check",q,nop,wk_width(im,q))) return -1;
+        hits++;
+    }
+    return hits==2?0:kp_unsupported("AMFI's unsigned binary check has an unknown shape");
+}
+/* AMFI's execve hook kills binaries that have no code signature at all. iOS 5.1-6
+ * skip that only for amfi_get_out_of_my_way, and iOS 10 never does; iOS 7-8 ask
+ * _cs_enforcement, which --cs-enforcement makes return 0. */
+static int wk_amfi_unsigned(struct wk_image *im,struct wk_range code) {
+    static const char label[]="AMFI unsigned binary check";
+    if(im->xnu>=2423 && im->xnu<3247) return 0;
+    size_t s=wk_amfi_string(im,"no code signature");
+    if(s==SIZE_MAX) return 0;
+    struct wk_refs refs=wk_refs_to(im,wk_va(im,s));
+    if(refs.overflow) return kp_unsupported("Too many references to AMFI's unsigned binary message");
+    size_t found=SIZE_MAX;unsigned rd=0,n=0;
+    /* Literal pools can decode as references, so only the check itself counts. */
+    for(size_t i=0;i<refs.count;i++) {
+        size_t ref=refs.positions[i];
+        if(!wk_in(code,ref,2)) continue;
+        if(im->xnu>=3247 && im->xnu<3789) return wk_amfi_unsigned_ios9(im,ref);
+        for(size_t p=im->xnu>=3789?ref:ref-0x18;p<ref+0x10 && p+6<=code.end;p+=2) {
+            uint16_t h=wk_u16(im,p),b=wk_u16(im,p+2);unsigned r,w=2;
+            if(im->xnu>=3789) {
+                if((h&0xfffe)!=0x2000 || (b&0xff00)!=0xbd00) continue;
+                r=0;
+            } else {
+                if((h&0xf800)==0x7800) r=h&7;
+                else if((h&0xf8ff)==0x2001) r=(h>>8)&7;
+                else if((h&0xfff0)==0xf890 && (b>>12)<8) { r=b>>12;w=4; }
+                else continue;
+                if(w==2 && b==0xbf00) w=4;
+                size_t c=p+w;
+                if((wk_u16(im,c)&0xff78)==0x4478) c+=2; /* add rN,pc */
+                if(wk_u16(im,c)!=(0x2800|r<<8)) continue;
+            }
+            if(found!=SIZE_MAX && found!=p) return kp_unsupported("AMFI's unsigned binary check is ambiguous");
+            found=p;rd=r;n=w;
+        }
+    }
+    if(found==SIZE_MAX) return kp_unsupported("AMFI's unsigned binary check has an unknown shape");
+    const unsigned char set[4]={1,(unsigned char)(0x20|rd),0x00,0xbf};
+    return wk_add(im,label,found,set,n);
+}
+/* AMFI logs every signature it is made to accept; drop that call. */
+static int wk_amfi_quiet(struct wk_image *im,struct wk_range code) {
+    static const unsigned char nop[4]={0x00,0xbf,0x00,0xbf};
+    size_t s=wk_amfi_string(im,"AMFI: Invalid signature but permitting execution\n");
+    if(s==SIZE_MAX) return 0;
+    struct wk_refs refs=wk_refs_to(im,wk_va(im,s));
+    for(size_t i=0;i<refs.count;i++) {
+        size_t ref=refs.positions[i];
+        if(!wk_in(code,ref,2)) continue;
+        for(size_t p=ref+2;p<ref+0x10 && p+4<=code.end;p+=wk_width(im,p)) {
+            int kind;(void)wk_branch(im,p,&kind);
+            if(kind!=3 && (wk_u16(im,p)&0xff87)!=0x4780) continue;
+            if(wk_add(im,"AMFI invalid signature message",p,nop,wk_width(im,p))) return -1;
+            break;
+        }
+    }
+    return 0;
+}
+static int wj_sandbox_container_kill(struct wk_image *im);
 static int wk_amfi(struct wk_image *im) {
     const unsigned char yes[4]={1,0x20,0x70,0x47};
     struct wk_range code={0,0};
@@ -661,6 +791,7 @@ static int wk_amfi(struct wk_image *im) {
         }
         return kp_unsupported("Cannot identify the ARM AMFI text section");
     }
+    if(wk_amfi_unsigned(im,code) || wk_amfi_quiet(im,code) || wj_sandbox_container_kill(im)) return -1;
     size_t pmap=wk_symbol(im,"_pmap_lookup_in_static_trust_cache"),memcmp_fn=wk_symbol(im,"_memcmp"),selected=SIZE_MAX;
     for (size_t p=code.start;p+8<=code.end;p+=wk_width(im,p)) {
         int kind; size_t to=wk_branch(im,p,&kind);
@@ -669,7 +800,8 @@ static int wk_amfi(struct wk_image *im) {
         if (pmap!=SIZE_MAX && resolved==pmap && wk_u16(im,p+4)==0xf000 && wk_u16(im,p+6)==1) {
             function=wk_function(im,p);
             if (function==SIZE_MAX || p-function>32) continue;
-        } else if (memcmp_fn!=SIZE_MAX && resolved==memcmp_fn && p>=code.start+2 && wk_u16(im,p-2)==0x2213) {
+        } else if (memcmp_fn!=SIZE_MAX && resolved==memcmp_fn && p>=code.start+6 &&
+                   (wk_u16(im,p-2)==0x2213 || wk_u16(im,p-4)==0x2213 || wk_u16(im,p-6)==0x2213)) {
             function=wk_function(im,p);
             if (function==SIZE_MAX || p-function>192) continue;
             unsigned nineteen=0,back=0;
@@ -688,7 +820,7 @@ static int wk_amfi(struct wk_image *im) {
     /* No static trust cache to force: let AMFI accept any signature, as the
      * amfi_allow_any_signature boot-arg would. */
     if (selected==SIZE_MAX && memmem(im->b,im->len,"amfi_allow_any_signature",24))
-        return wk_amfi_bootarg(im,"amfi_allow_any_signature","AMFI amfi_allow_any_signature boot-arg");
+        return wk_amfi_bootarg(im,"amfi_allow_any_signature","AMFI amfi_allow_any_signature boot-arg",code);
     if (selected==SIZE_MAX)
         return kp_unsupported("Cannot resolve the ARM AMFI static CDHash lookup");
     return wk_add(im,"AMFI static trust-cache lookup",selected,yes,4);
@@ -1092,6 +1224,8 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
         case KP_DEBUGGER:rc=wk_debugger(&im);break;
         case KP_AMFI_GET_OUT_OF_MY_WAY:rc=wk_amfi_get_out_of_my_way(&im);break;
         case KP_IOMFB_AP_BICS:kp_absent("ARM32 IOMFB never selects SEP-backed BICS");rc=0;break;
+        case KP_IMG4_FIRMWARE:case KP_CRYPTEX:case KP_AKS_ERRORS:case KP_KEYBAG_IDENTITY:case KP_BIOMETRIC_SEP:case KP_SEP_FAILURES:
+            kp_absent("This patch targets the SEP and AppleImage4 drivers of ARM64 kernels");break;
         default:rc=id>=KP_TFP0?patch_arm32_jailbreak(&im,(enum kp_id)id):-1;break;
         }
         if(kp_finish(rc)) failed=1;

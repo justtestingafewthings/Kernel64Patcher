@@ -695,13 +695,15 @@ static int ka_developer_body(const struct kd_ctx *ctx, size_t p, int enabled, ui
     int request_match = ctx->len - p >= 80;
     for (size_t i = 0; request_match && i < sizeof(request) / sizeof(request[0]); ++i)
         request_match = kd_executable(ctx, p + i * 4) &&
-                        (i ? kd_word(ctx, p + i * 4) : first) == request[i];
+                        ((i ? kd_word(ctx, p + i * 4) : first) & (i == 9 ? 0xffe0001f : 0xffffffff)) ==
+                        (request[i] & (i == 9 ? 0xffe0001f : 0xffffffff));
     if (request_match && kd_word(ctx, p + 56) == (enabled ? 0xf90003e8 : 0xf90003ff) &&
         kd_word(ctx, p + 60) == 0x910043e0 &&
         (kd_word(ctx, p + 64) & 0xfc000000) == 0x94000000 &&
         kd_word(ctx, p + 68) == 0xa9477bfd && kd_word(ctx, p + 72) == 0x910203ff &&
         kd_word(ctx, p + 76) == 0xd65f0fff) {
-        *slot = kd_branch(ctx, p + 64); *field = 0;
+        *slot = kd_branch(ctx, p + 64);
+        *field = (kd_word(ctx, p + 36) >> 5) & 0xffff; /* the request number varies by version */
         return *slot != KD_NONE && kd_executable(ctx, *slot);
     }
     uint32_t page = first, load = kd_word(ctx, p + 4);
@@ -864,12 +866,137 @@ setters:;
                        "AMFI developer-mode preservation");
 }
 
+/* AMFI's execve hook kills binaries that have no code signature (iOS 7+). */
+static int ka_unsigned(struct kd_ctx *ctx,const struct ka_scope *scope) {
+    static const char label[]="AMFI unsigned binary check",message[]="\0no code signature";
+    const unsigned char *s=memmem(ctx->buf+scope->text,scope->text_size,message,sizeof(message));
+    if(!s) s=memmem(ctx->buf,ctx->len,message,sizeof(message)); /* merged string sections */
+    if(!s) return kp_unsupported("AMFI's unsigned binary message is missing");
+    size_t string=(size_t)(s-ctx->buf)+1,ref=kd_xref(ctx,scope->code,scope->code_end,string);
+    if(ref==KD_NONE || kd_xref(ctx,ref+4,scope->code_end,string)!=KD_NONE)
+        return kp_unsupported("No unique reference to AMFI's unsigned binary message");
+    uint32_t w;
+    if(ctx->xnu<2782) { /* adrp; add; cbnz w0,<kill>; b <allow> */
+        w=kd_word(ctx,ref+8);
+        if(((w&0xff00001f)==0x35000000 || w==0xd503201f) && (kd_word(ctx,ref+12)&0xfc000000)==0x14000000)
+            return kd_add_word(ctx,ref+8,0xd503201f,label);
+    } else if(ctx->xnu<3247) { /* cbz w0,<allow>; mov wN,#0; adr */
+        w=kd_word(ctx,ref-8);
+        if((w&0xff00001f)==0x34000000) w=0x14000000|((uint32_t)kd_signed((w>>5)&0x7ffff,19)&0x3ffffff);
+        if((w&0xfc000000)==0x14000000 && (kd_word(ctx,ref-4)&0xffffffe0)==0x52800000)
+            return kd_add_word(ctx,ref-8,w,label);
+    } else { /* mov wN,#0 is the hook's result */
+        w=kd_word(ctx,ref-4);
+        if((w&0xffffffc0)==0x52800000) return kd_add_word(ctx,ref-4,(w&31)|0x52800020,label);
+        /* iOS 11+ returns the missing blob in x0: return 1 instead of storing the message. */
+        for(size_t p=ref+4;p<=ref+8;p+=4) {
+            w=kd_word(ctx,p);
+            if((w&0xfffffc1f)==(0xf9000000|(kd_word(ctx,ref)&31)) || w==0x52800020)
+                return kd_add_word(ctx,p,0x52800020,label);
+        }
+    }
+    return kp_unsupported("AMFI's unsigned binary check has an unknown shape");
+}
+/* The start of the string that contains `text`, or KD_NONE. */
+static size_t ka_string_start(const struct kd_ctx *ctx,const char *text) {
+    size_t s=kd_string(ctx,text);
+    while(s!=KD_NONE && s && ctx->buf[s-1]) s--;
+    return s;
+}
+/* The only conditional branch into the block that holds `ref`, or KD_NONE.
+ * *entries counts them. */
+static size_t ka_block_entry(const struct kd_ctx *ctx,size_t ref,unsigned *entries) {
+    size_t fn=kd_function(ctx,ref),block=ref,from=KD_NONE,end;
+    *entries=0;
+    if(fn==KD_NONE || !kd_exec_bounds(ctx,ref,NULL,&end)) return KD_NONE;
+    while(block>fn && ref-block<32 && (kd_branch(ctx,block-4)==KD_NONE ||
+          (kd_word(ctx,block-4)&0xfc000000)==0x94000000)) block-=4;
+    for(size_t p=fn;p+4<=end && p<ref+0x2000;p+=4) {
+        size_t to=kd_branch(ctx,p);
+        if((kd_word(ctx,p)&0x7c000000)==0x14000000 || to==KD_NONE || to<block || to>ref) continue;
+        from=p;(*entries)++;
+    }
+    return *entries==1?from:KD_NONE;
+}
+/* Turn the conditional branch at p into an unconditional one. */
+static int ka_always(struct kd_ctx *ctx,size_t p,const char *label) {
+    int64_t d=((int64_t)kd_branch(ctx,p)-(int64_t)p)/4;
+    return kd_add_word(ctx,p,0x14000000|((uint32_t)d&0x3ffffff),label);
+}
+static int ka_conditional(uint32_t w) {
+    return (w&0xff000010)==0x54000000 || (w&0x7e000000)==0x34000000 || (w&0x7e000000)==0x36000000;
+}
+/* iOS 12+: the hook first kills code without a blob when cs_debug_fail_on_unsigned_code is set. */
+static int ka_unsigned_exec(struct kd_ctx *ctx) {
+    static const char label[]="AMFI completely unsigned code check";
+    size_t s=ka_string_start(ctx,"Attempt to execute completely unsigned code"),ref;
+    if(s==KD_NONE) return 0;
+    ref=kd_xref(ctx,0,ctx->len,s);
+    if(ref==KD_NONE || kd_xref(ctx,ref+4,ctx->len,s)!=KD_NONE)
+        return kp_unsupported("No unique reference to AMFI's completely unsigned code message");
+    for(size_t p=ref-4;p>=ref-48;p-=4) {
+        uint32_t w=kd_word(ctx,p);
+        size_t to=kd_branch(ctx,p);
+        if(to==KD_NONE || (w&0xfc000000)==0x94000000) continue;
+        if(to>ref && ((w&0xff000000)==0x34000000 || (w&0xfc000000)==0x14000000)) {
+            /* A `b` is another block's exit unless it follows the `cbnz x0` blob test. */
+            if((w&0xfc000000)==0x14000000 && (kd_word(ctx,p-4)&0x7f000000)!=0x35000000 && kd_word(ctx,p-4)!=0xb9400108) break;
+            return ka_always(ctx,p,label);
+        }
+        break;
+    }
+    unsigned entries;size_t from=ka_block_entry(ctx,ref,&entries);
+    if(from!=KD_NONE) return kd_add_word(ctx,from,0xd503201f,label);
+    if(!entries) { kp_absent("No branch enters AMFI's completely unsigned code kill");return 0; }
+    return kp_unsupported("Several branches enter AMFI's completely unsigned code kill");
+}
+/* iOS 18+: `bl <mode on>; cbz w0,<allow>; cbz xN,<unsigned: mov w0,#3; b allow>` decides
+ * for both the execve and the library hooks, which then dereference the missing blob. */
+static int ka_restricted_execution(struct kd_ctx *ctx) {
+    if(kd_string(ctx,"not allowed for Restricted Execution Mode state")==KD_NONE) return 0;
+    size_t hit=KD_NONE;
+    for(size_t n=0;n<ctx->region_count;n++) {
+        const struct kd_region *r=&ctx->regions[n];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+3)&~(size_t)3;p+16<=r->off+r->size;p+=4) {
+            uint32_t call=kd_word(ctx,p);
+            if((kd_word(ctx,p+4)&0xff00001f)!=0x34000000 || (kd_word(ctx,p+8)&0xff000000)!=0xb4000000 ||
+               ((call&0xfc000000)!=0x94000000 && call!=0x52800000)) continue;
+            size_t allow=kd_branch(ctx,p+4),none=kd_branch(ctx,p+8);
+            if(allow==KD_NONE || none==KD_NONE || kd_word(ctx,none)!=0x52800060 || kd_branch(ctx,none+4)!=allow ||
+               kd_word(ctx,none-8)!=0x52800040 || kd_branch(ctx,none-4)!=allow) continue;
+            if(hit!=KD_NONE) return kp_unsupported("Several Restricted Execution Mode policies");
+            hit=p;
+        }
+    }
+    if(hit==KD_NONE) return kp_unsupported("No Restricted Execution Mode policy");
+    return kd_add_word(ctx,hit,0x52800000,"AMFI Restricted Execution Mode check");
+}
+/* Sandbox's execve hook kills non-platform binaries outside a container on a normal boot. */
+static int ka_sandbox_container_kill(struct kd_ctx *ctx) {
+    static const char label[]="Sandbox execve container kill";
+    size_t s=ka_string_start(ctx,"&& !i_can_has_debugger");
+    if(s==KD_NONE) return 0;
+    size_t ref=kd_xref(ctx,0,ctx->len,s);
+    if(ref==KD_NONE || kd_xref(ctx,ref+4,ctx->len,s)!=KD_NONE)
+        return kp_unsupported("No unique Sandbox container kill message reference");
+    unsigned entries;size_t from=ka_block_entry(ctx,ref,&entries),skip=kd_branch(ctx,ref-4);
+    if(from!=KD_NONE) return kd_add_word(ctx,from,0xd503201f,label);
+    if(entries) return kp_unsupported("Several branches enter the Sandbox container kill");
+    if(skip!=KD_NONE && skip>ref && skip-ref<0x40 &&
+       (ka_conditional(kd_word(ctx,ref-4)) || (kd_word(ctx,ref-8)&0xff00001f)==0x7100001f))
+        return ka_always(ctx,ref-4,label);
+    kp_absent("No branch enters the Sandbox container kill");return 0;
+}
+
 static int kd_amfi_patch(struct kd_ctx *ctx, enum kp_id id) {
     int modern = 0;
     struct ka_scope scope={0,0,0,0};
     if (ka_scope(ctx, &scope)) return ka_fail("cannot validate the AMFI kext mapping");
     switch(id) {
-    case KP_AMFI_TRUST: return ka_trust(ctx,&scope,&modern,1);
+    case KP_AMFI_TRUST: return ka_trust(ctx,&scope,&modern,1) || ka_unsigned(ctx,&scope) ||
+                             ka_unsigned_exec(ctx) || ka_restricted_execution(ctx) ||
+                             ka_sandbox_container_kill(ctx) ? -1 : 0;
     case KP_AMFI_SHA1:
         /* Inspect the query ABI without requesting or recording its edit. */
         if(ka_trust(ctx,&scope,&modern,0)) return -1;

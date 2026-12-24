@@ -168,13 +168,32 @@ static int da_cond(uint32_t w) {
  * block must then be taken and a branch into it must not. */
 static int da_decode_edge(struct kd_ctx *c,size_t q,int into,const char *label) {
     uint32_t w=kd_word(c,q),cmp=kd_word(c,q-4);
-    if((w&0x7e000000u)==0x34000000u)
-        return ((w>>24)&1)==(uint32_t)into && kd_add_word(c,q,w|31u,label)>=0;
+    if((w&0x7e000000u)==0x34000000u) {
+        if(((w>>24)&1)==(uint32_t)into) return kd_add_word(c,q,w|31u,label)>=0;
+        return into && kd_add_word(c,q,0xd503201fu,label)>=0;
+    }
     unsigned taken=0x2685u>>(w&15)&1; /* eq cs pl vc ls ge le */
     if((w&15)>=14 || taken==(unsigned)into || (cmp&0x7fe0fc1fu)!=0x6b00001fu) return 0;
     return kd_add_word(c,q-4,(cmp&~(31u<<16))|((cmp>>5)&31)<<16,label)>=0;
 }
-/* iOS 11-13 decode firmware inline in AppleFirmwareDecodeImage4: the trust
+/* iOS 10.0-10.2 return no payload when the trust evaluation fails, without a
+ * diagnostic. It is the callback-taking call before the first property check. */
+static int da_firmware_quiet_trust(struct kd_ctx *c,size_t property,const char *label) {
+    for(size_t q=property-4;q>=property-24;q-=4) {
+        uint32_t w=kd_word(c,q);
+        if((w&0xff000000u)!=0x35000000u) continue;
+        if(((w&31)!=0 && (w&31)!=31) || !da_bl(kd_word(c,q-4))) return 0;
+        for(size_t p=q-8;p>=q-36;p-=4) {
+            size_t callback;
+            unsigned reg;
+            if(kd_address(c,p,&reg,&callback) && reg==2 && kd_executable(c,callback))
+                return kd_add_word(c,q,w|31u,label)>=0;
+        }
+        return 0;
+    }
+    return 0;
+}
+/* iOS 10-13 decode firmware inline in AppleFirmwareDecodeImage4: the trust
  * evaluation, manifest property checks and payload hash each lead to a
  * diagnostic block that returns no payload. */
 static int da_firmware_decode(struct kd_ctx *c,const char *label) {
@@ -182,12 +201,20 @@ static int da_firmware_decode(struct kd_ctx *c,const char *label) {
         "Image4: Invalid board id","Image4: Invalid chip id","Image4: Invalid epoch",
         "Image4: Invalid ecid","Image4: Invalid production status",
         "Image4: Invalid security mode","Image4: Invalid security domain",
-        "Image4: Payload hash check failed"};
-    size_t anchor=KD_NONE;
+        "Image4: Payload hash check failed","Image4: Manifest hash check failed",
+        "Image4: Effective production status did not match",
+        "Image4: Effective security mode did not match"};
+    size_t anchor=KD_NONE,property=KD_NONE;
+    int quiet=0;
     for(size_t i=0;i<sizeof(checks)/sizeof(*checks);i++) {
         size_t strings[4],ns=da_strings(c,checks[i],strings,4),ref=KD_NONE;
+        if(!i && !ns) {
+            quiet=1;
+            ns=da_strings(c,"Image4: Payload hash check failed",strings,4);
+        }
         if(!ns || ns==KD_NONE) return da_fail(label);
         for(size_t s=0;s<ns;s++) {
+            if(!i && quiet && memcmp(c->buf+strings[s],"Image4: ",8)) continue;
             size_t refs[4],nr=da_refs(c,strings[s],refs,4);
             if(nr==KD_NONE) return da_fail(label);
             /* Other drivers carry the same Image4 diagnostics. */
@@ -199,6 +226,7 @@ static int da_firmware_decode(struct kd_ctx *c,const char *label) {
         }
         if(ref==KD_NONE) return da_fail(label);
         if(!i) anchor=ref;
+        if(!i && quiet) continue;
         size_t start,end,block=ref;
         if(!kd_exec_bounds(c,ref,&start,&end)) return da_fail(label);
         while(block>start+4 && ref-block<20) {
@@ -216,10 +244,12 @@ static int da_firmware_decode(struct kd_ctx *c,const char *label) {
         for(size_t q=lo;q<hi;q+=4) {
             if(!da_cond(kd_word(c,q)) || kd_branch(c,q)!=block) continue;
             if(!da_decode_edge(c,q,1,label)) return da_fail(label);
+            if(i==1 && property==KD_NONE) property=q;
             edges++;
         }
         if(!edges) return da_fail(label);
     }
+    if(quiet && (property==KD_NONE || !da_firmware_quiet_trust(c,property,label))) return da_fail(label);
     return 0;
 }
 static int da_firmware(struct kd_ctx *c) {

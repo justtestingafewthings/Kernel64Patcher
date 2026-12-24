@@ -23,7 +23,7 @@ static int nor_add_payload(size_t offset,uint32_t address,const unsigned char *d
     }
     return 0;
 }
-static int nor_cave(const struct wk_image *im,size_t need,size_t *out);
+static int nor_cave(const struct wk_image *im,size_t need,int header_only,size_t *out);
 static int nor_branch32(uint32_t from,uint32_t to,int link,unsigned char *out) {
     int64_t d=(int64_t)to-(int64_t)from-4;
     if ((d&1) || d < -(INT64_C(1)<<24) || d >= (INT64_C(1)<<24)) return -1;
@@ -295,7 +295,7 @@ static int nor_early_bridge(const struct wk_image *im) {
     size_t flash_size=flash_bridge ? 12+sizeof nor_flash_early_thumb:0;
     size_t cave;
     if(rerun_cave!=SIZE_MAX) cave=rerun_cave;
-    else if(nor_cave(im,flash_at+flash_size,&cave))
+    else if(nor_cave(im,flash_at+flash_size,0,&cave))
         return kp_unsupported("No verified executable space for early NOR read bridge");
     uint32_t cv=wk_va(im,cave);
     unsigned char *payload=calloc(1,flash_at+flash_size);
@@ -649,7 +649,7 @@ static int nor_physical_2107_verified(const struct wk_image *im) {
            read_le32(im->b+mapping+8+0x40)==(wk_va(im,length)|1u) &&
            read_le32(im->b+mapping+8+0x14)==(wk_va(im,release)|1u);
 }
-static int nor_cave(const struct wk_image *im,size_t need,size_t *out) {
+static int nor_cave(const struct wk_image *im,size_t need,int header_only,size_t *out) {
     const unsigned char *b=im->b;
     uint32_t n=read_le32(b+16),cmdsize=read_le32(b+20);
     if(n>128 || 28u+cmdsize>im->len) return -1;
@@ -674,7 +674,7 @@ static int nor_cave(const struct wk_image *im,size_t need,size_t *out) {
                 }
             }
             first=(first+3)&~(size_t)3;
-            if(first<=last && need<=last-first && wk_va(im,first)) {
+            if(!header_only && first<=last && need<=last-first && wk_va(im,first)) {
                 size_t q=first;
                 while(q<first+need && !b[q]) q++;
                 if(q==first+need) { *out=first; p+=sz; continue; }
@@ -842,10 +842,19 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
     size_t flash_at=(commit_at+commit_size+3u)&~(size_t)3u;
     size_t flash_payload=early_flash ? sizeof nor_flash_early_thumb:sizeof nor_flash_boot_thumb;
     size_t flash_size=flash_bridge ? 12+flash_payload:0;
-    if(rerun_cave!=SIZE_MAX) cave=rerun_cave;
-    else if(nor_cave(im,flash_at+flash_size,&cave))
+    /* iOS 10.3.1 has no single gap for the payload, so the commit stub gets its own. */
+    size_t commit_cave=SIZE_MAX;
+    int splittable=boot_bridge && commit_bridge && !flash_bridge;
+    if(rerun_cave!=SIZE_MAX) {
+        cave=rerun_cave;
+        int kind;size_t to=splittable?wk_branch(im,cave+36,&kind):SIZE_MAX;
+        if(to!=SIZE_MAX && to!=cave+commit_at) commit_cave=to;
+    } else if(nor_cave(im,flash_at+flash_size,0,&cave) &&
+              (!splittable || nor_cave(im,flash_at-commit_at,0,&commit_cave) || nor_cave(im,commit_at,1,&cave) ||
+               (commit_cave<cave+commit_at && cave<commit_cave+flash_at-commit_at)))
         return kp_unsupported("No verified executable space for NOR read bridge");
     uint32_t cv=wk_va(im,cave),hv=wk_va(im,hook);
+    uint32_t commit_va=commit_cave!=SIZE_MAX?wk_va(im,commit_cave):cv+(uint32_t)commit_at;
     if(flash_rerun && flash_bridge) {
         flash_slot=nor_flash_vtable_slot(im,flash_module,cv+(uint32_t)flash_at+1u);
         if(flash_slot==SIZE_MAX) return kp_unsupported("Existing Flash Boot Block bridge slot was not found");
@@ -871,7 +880,7 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
            nor_branch32(cv+20,wk_va(im,epilogue),0,payload+20) ||
            nor_branch32(cv+26,cv+trampoline+read_size,1,payload+26) ||
            nor_branch32(cv+30,wk_va(im,epilogue),0,payload+30) ||
-           nor_branch32(cv+36,cv+commit_at,1,payload+36) ||
+           nor_branch32(cv+36,commit_va,1,payload+36) ||
            nor_branch32(cv+40,wk_va(im,epilogue),0,payload+40))
             return kp_unsupported("NOR dispatcher return is outside Thumb branch range");
     } else if(boot_bridge || commit_bridge) {
@@ -1007,10 +1016,13 @@ static int wk_nor_read_bridge(const struct wk_image *im) {
             nor_u32(payload+at+0x12c,(wk_va(im,flash_wrap)|1u)-anchor);
         }
     }
-    if(rerun_cave!=SIZE_MAX && (cave>im->len || flash_at+flash_size>im->len-cave ||
-                                memcmp(im->b+cave,payload,flash_at+flash_size)))
+    size_t main_size=commit_cave!=SIZE_MAX?commit_at:flash_at+flash_size,rest=flash_at-commit_at;
+    if(rerun_cave!=SIZE_MAX && (cave>im->len || main_size>im->len-cave || memcmp(im->b+cave,payload,main_size) ||
+                                (commit_cave!=SIZE_MAX && (commit_cave>im->len || rest>im->len-commit_cave ||
+                                                           memcmp(im->b+commit_cave,payload+commit_at,rest)))))
         return kp_unsupported("Existing NOR read bridge does not match this patcher's payload");
-    if(nor_add_payload(cave,cv,payload,flash_at+flash_size,
+    if(commit_cave!=SIZE_MAX && nor_add_payload(commit_cave,commit_va,payload+commit_at,rest,"NOR commit selector")) return -1;
+    if(nor_add_payload(cave,cv,payload,main_size,
               commit_bridge ? "bounded NOR read/write/commit selectors":
               write_bridge ? "bounded NOR read/write selectors":"bounded NOR read selector") ||
        wk_add(im,"NOR read dispatcher branch",hook,branch,sizeof branch)) return -1;

@@ -64,7 +64,7 @@ static int same_target(const char *a,const char *b) {
 
 static void usage(const char *program) {
     static const char *const rows[][2]={
-        {"-a","Patch AMFI"},
+        {"-a","Patch AMFI and code-signing page enforcement"},
         {"-f","Patch AppleFirmwareUpdate img4 signature check"},
         {"-s","Patch SPU firmware-validation failure"},
         {"-r","Patch rootvp authentication panic (iOS 15+)"},
@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
             report=argv[++i];
         }
         else if (!strcmp(argv[i], "--no-symbols")) kp_ignore_symbols=1;
-        else if (!strcmp(argv[i], "-a")) { selection |= KP_AMFI_BUNDLE;legacy_amfi=1; }
+        else if (!strcmp(argv[i], "-a")) { selection |= KP_AMFI_BUNDLE|KP_BIT(KP_VM_FAULT_CS);legacy_amfi=1; }
         else if (!strcmp(argv[i], "-f")) selection |= KP_BIT(KP_FIRMWARE);
         else if (!strcmp(argv[i], "-s")) selection |= KP_BIT(KP_SPU);
         else if (!strcmp(argv[i], "-r")) selection |= KP_BIT(KP_ROOTVP);
@@ -125,6 +125,7 @@ int main(int argc, char **argv) {
     kp.selection=selection;kp.dry_run=dry_run;
     /* -j applies every validated member; explicitly named members stay mandatory. */
     if(jailbreak) kp.optional=KP_JB_BUNDLE&~explicit_selection;
+    if(legacy_amfi) kp.optional|=KP_BIT(KP_VM_FAULT_CS)&~explicit_selection;
     printf("%s: Starting...\n", __func__);
     fp = fopen(argv[1], "rb");
     if (!fp) { perror(argv[1]); return 1; }
@@ -196,6 +197,7 @@ int main(int argc, char **argv) {
             pos += cmdsize;
         }
         if (pos != end) { fprintf(stderr, "Invalid load-command extent.\n"); goto cleanup; }
+        if(legacy_amfi) kp.selection|=KP_BIT(KP_CS_ENFORCEMENT)|KP_BIT(KP_LIBRARY_VALIDATION);
         if (patch_dynamic_kernel(image, image_len, kp.selection)) goto cleanup;
     } else {
         fprintf(stderr, "Expected a decompressed ARM or ARM64 Mach-O kernel.\n");

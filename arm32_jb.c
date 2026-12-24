@@ -310,10 +310,43 @@ static size_t wj_tce_scan(const struct wk_image *im,struct wj_tce *out,size_t ca
     }
     return count;
 }
+static int wj_ldr_imm(const struct wk_image *im,size_t p,uint16_t op,unsigned *t,unsigned *n,uint32_t *off) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    if((a&0xfff0)!=op) return 0;
+    *n=a&15;*t=b>>12;*off=b&0xfff;
+    return 1;
+}
+/* iOS 10.3 has no TF_PLATFORM test: `cmp victim,kernel_task; beq far`, where
+ * `far: mrc rC,TPIDRPRW; ldr.w rC,[rC,#task]; ...; cmp rC,rK; beq back`. */
+static size_t wj_tce_scan_103(const struct wk_image *im,struct wj_tce *out,size_t cap) {
+    size_t count=0;uint32_t task=0;
+    struct wk_range code=im->modules[0].text;
+    for(size_t p=code.start+4;p+8<=code.end;p+=2) {
+        unsigned n,m;int kind;
+        /* The preceding instruction loads kernel_task from its global. */
+        uint16_t load=wk_u16(im,p-2);
+        if(!wj_cmp_regs(wk_u16(im,p),&n,&m) || n==m || (load&0xffc0)!=0x6800 || (load&7u)!=m) continue;
+        if((wk_u16(im,p+2)&0xff00)!=0xd000) continue;
+        size_t t=wk_branch(im,p+2,&kind);
+        if(t==SIZE_MAX || t<code.start || t+0x20>code.end || wk_u16(im,t)!=0xee1d || (wk_u16(im,t+2)&0xfff)!=0xf90) continue;
+        unsigned c=wk_u16(im,t+2)>>12,rt,rn;uint32_t off;
+        if(!wj_ldr_imm(im,t+4,0xf8d0,&rt,&rn,&off) || rt!=c || rn!=c) continue;
+        for(size_t q=t+8;q<=t+0x14;q+=wk_width(im,q)) {
+            unsigned x,y;
+            if(!wj_cmp_regs(wk_u16(im,q),&x,&y)) continue;
+            if(x!=c || (wk_u16(im,q+2)&0xff00)!=0xd000 || wk_branch(im,q+2,&kind)!=p+4) break;
+            if((task && task!=off) || count==cap) return 0;
+            task=off;out[count++]=(struct wj_tce){q,0,c};
+            break;
+        }
+    }
+    return count==3?count:0;
+}
 static int wj_task_conversion(struct wk_image *im) {
     struct wj_tce sites[256];
     size_t count=wj_tce_scan(im,sites,256);
     uint32_t global=0;
+    if(!count && !jb_before_task_conversion(im->xnu,im->b,im->len) && im->xnu==3789) count=wj_tce_scan_103(im,sites,256);
     for(size_t i=0;i<count;i++) if(sites[i].global) {
         if(global && global!=sites[i].global) return kp_unsupported("task_conversion_eval comparisons use different kernel_task globals");
         global=sites[i].global;
@@ -592,14 +625,57 @@ static size_t wj_sandbox_ops(const struct wk_image *im,int *present) {
     *present=memmem(im->b,im->len,full,strlen(full))!=NULL;
     return wj_policy_ops(im,full,legacy?"":"Sandbox",&ambiguous);
 }
-/* iPhone OS 3: the execve hook's container kill becomes `movs rN,#0; b` to the CBZ target, which expects rN zero. */
+/* ARMv6 builds: iOS 2-3 skip the kill with a BNE; iOS 4 predicates it on `cmp; cmpeq rN,#0`. */
+static int wj_sandbox_container_kill_arm(struct wk_image *im,size_t ref) {
+    static const unsigned char never_equal[4]={0x00,0x00,0x5d,0xe3}; /* cmp sp,#0 */
+    uint32_t w=read_le32(im->b+ref),before=ref>=4?read_le32(im->b+ref-4):0;
+    if(w>>28==14 && ((before&0xff000000)==0x1a000000 || (before&0xff000000)==0xea000000)) {
+        unsigned char b[4]={(unsigned char)before,(unsigned char)(before>>8),(unsigned char)(before>>16),0xea};
+        return wk_add(im,"Sandbox execve container kill",ref-4,b,4);
+    }
+    if(w>>28==0 && (read_le32(im->b+ref+4)&0xff000000)==0x0a000000)
+        for(size_t p=ref-4;p+24>=ref;p-=4) {
+            uint32_t x=read_le32(im->b+p);
+            if((x&0xfff0ffff)==0x03500000 || x==0xe35d0000) return wk_add(im,"Sandbox execve container kill",p,never_equal,4);
+            if((x>>28)>1) break;
+        }
+    return kp_unsupported("Unrecognized ARM-mode Sandbox container kill");
+}
+/* With a CBZ right before it, the kill becomes `movs rN,#0; b` to the CBZ target, which expects rN zero. */
 static int wj_sandbox_container_kill(struct wk_image *im) {
     size_t s=wk_string(im,"outside of container && !i_can_has_debugger",0),ref;
     if(s==SIZE_MAX) return 0;
-    if(wk_unique(wk_refs_to(im,wk_va(im,s)),&ref)) return kp_unsupported("No unique Sandbox container kill message reference");
+    struct wk_refs refs=wk_refs_to(im,wk_va(im,s));
+    if(!refs.count && !refs.overflow) {
+        wk_arm_references(&refs,im,wk_va(im,s));
+        if(!wk_unique(refs,&ref)) return wj_sandbox_container_kill_arm(im,ref);
+    }
+    if(!refs.count && !refs.overflow) { kp_absent("Nothing uses the Sandbox container kill message");return 0; }
+    if(wk_unique(refs,&ref)) return kp_unsupported("No unique Sandbox container kill message reference");
     int kind;size_t br=ref-2,to=wk_branch(im,br,&kind);
     uint16_t h=wk_u16(im,br);
-    if((h&0xfd00)!=0xb100 || kind!=1 || to==SIZE_MAX || to<=ref+2 || to-ref>=0x40) return kp_unsupported("No CBZ before the Sandbox container kill");
+    if((h&0xfd00)!=0xb100 || kind!=1 || to==SIZE_MAX || to<=ref+2 || to-ref>=0x40) {
+        /* Unoptimized iPhone OS 3 builds skip the kill with a wide conditional branch. */
+        to=wk_branch(im,ref-4,&kind);
+        if(wk_width(im,ref-4)==4 && kind==1 && to!=SIZE_MAX && to>ref && to-ref<0x40)
+            return wk_b(im,"Sandbox execve container kill",ref,to);
+        /* Elsewhere the kill is a block of its own that one conditional branch enters. */
+        static const unsigned char nop[4]={0x00,0xbf,0x00,0xbf};
+        size_t fn=wk_function(im,ref),from=SIZE_MAX;
+        struct wk_range code=wk_code(im,ref);
+        if(fn==SIZE_MAX) return kp_unsupported("No function around the Sandbox container kill");
+        for(size_t p=fn;p<fn+0x1000 && p+4<=code.end;p+=wk_width(im,p)) {
+            size_t t=wk_branch(im,p,&kind);
+            if(kind!=1 || t==SIZE_MAX || t>ref || ref-t>8 || (p>=t && p<=ref)) continue;
+            int leaves=0;
+            for(size_t q=t;q<ref;q+=wk_width(im,q)) { int k;wk_branch(im,q,&k);leaves|=k==1||k==2; }
+            if(leaves) continue;
+            if(from!=SIZE_MAX) return kp_unsupported("Several branches enter the Sandbox container kill");
+            from=p;
+        }
+        if(from==SIZE_MAX) { kp_absent("No branch enters the Sandbox container kill");return 0; }
+        return wk_add(im,"Sandbox execve container kill",from,nop,wk_width(im,from));
+    }
     uint16_t mov=(uint16_t)(0x2000|((h&7)<<8));
     unsigned char m[2]={(unsigned char)mov,(unsigned char)(mov>>8)};
     if(wk_add(im,"Sandbox execve container kill",ref,m,2)) return -1;
@@ -1220,19 +1296,13 @@ static size_t wj_fn_insns_tables(const struct wk_image *im,size_t fn,size_t *out
     }
     return n;
 }
-static int wj_ldr_imm(const struct wk_image *im,size_t p,uint16_t op,unsigned *t,unsigned *n,uint32_t *off) {
-    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
-    if((a&0xfff0)!=op) return 0;
-    *n=a&15;*t=b>>12;*off=b&0xfff;
-    return 1;
-}
-/* `movt rM,#0x1000` at ins[i] after `movs|mov.w rM,#1` (up to two instructions earlier). */
+/* `movt rM,#0x1000` at ins[i] after `movs|mov.w|movw rM,#1` (up to two instructions earlier). */
 static int wj_cs_valid_mask(const struct wk_image *im,const size_t *ins,size_t i) {
     unsigned m=wk_u16(im,ins[i]+2)>>8;
     if(wk_u16(im,ins[i])!=0xf2c1 || (wk_u16(im,ins[i]+2)&0xf0ff) || m>14) return 0;
     for(size_t k=i;k>0 && k+3>i;k--) {
         uint16_t a=wk_u16(im,ins[k-1]),e=wk_u16(im,ins[k-1]+2);
-        if((m<8 && a==(0x2001|m<<8)) || (a==0xf04f && e==(0x0001|m<<8))) return 1;
+        if((m<8 && a==(0x2001|m<<8)) || ((a==0xf04f || a==0xf240) && e==(0x0001|m<<8))) return 1;
     }
     return 0;
 }
@@ -1378,6 +1448,9 @@ static int wj_cs_invalid_page_legacy(struct wk_image *im) {
         unsigned f=wj_flag_test(im,p,9);
         if(f==16) continue;
         size_t q=p+wk_width(im,p);int kind;
+        /* iOS 4.3 moves p_csflags to another register before the branch. */
+        uint16_t mv=wk_u16(im,q);
+        if((mv&0xff00)==0x4600 && ((mv>>3)&15)==f) { f=(mv&7)|((mv>>4)&8);q+=2; }
         wk_branch(im,q,&kind);
         if(kind!=1) continue;
         q+=wk_width(im,q);
@@ -1493,7 +1566,9 @@ static int wj_setuid(struct wk_image *im) {
             /* The test branches to the strip block (`ldrh; bic`), or opens an IT
              * block for the P_LTRACED test in front of it; iOS 3 tests MNT_NOSUID
              * alone and branches over a strip right behind the branch. */
-            size_t n=test+wk_width(im,test);int kind;size_t t=wk_branch(im,n,&kind);
+            size_t n=test+wk_width(im,test);
+            if((wk_u16(im,n)&0xf800)==0x9000) n+=2; /* iOS 10.3 spills a register in between */
+            int kind;size_t t=wk_branch(im,n,&kind);
             uint16_t h=wk_u16(im,n);
             int over=kind==1 && t>p && p>=n+wk_width(im,n) && p-(n+wk_width(im,n))<=8;
             if(!over && (!other || (!(kind==1 && t<=p && p-t<=8) && !((h&0xff00)==0xbf00 && (h&15))))) continue;

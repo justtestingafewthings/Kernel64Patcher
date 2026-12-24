@@ -200,11 +200,12 @@ static int dj_platform_test(const struct kd_ctx *c,size_t p,size_t end) {
     return 0;
 }
 /* Registers compared with kernel_task (global `at`, loaded into xK) in [from,to). */
-static unsigned dj_kernel_peers(const struct kd_ctx *c,size_t from,size_t to,unsigned k,unsigned *peers) {
-    unsigned count=0;
+static unsigned dj_kernel_peers(const struct kd_ctx *c,size_t from,size_t to,unsigned k,unsigned *peers,unsigned count,unsigned depth) {
     for(size_t z=from;z<to;z+=4) {
         uint32_t w=kd_word(c,z);unsigned n,m;
         if(dj_writes(w,k)) break;
+        size_t t=da_bl(w)?KD_NONE:kd_branch(c,z);
+        if(t!=KD_NONE && t>z && t<to && depth<3) count=dj_kernel_peers(c,t,to,k,peers,count,depth+1);
         if(!dj_cmp_regs(w,&n,&m) && (w&0xffe00c10)!=0xfa400000) continue;
         n=(w>>5)&31;m=(w>>16)&31;
         unsigned o=n==k?m:m==k?n:32;
@@ -246,7 +247,7 @@ static int dj_task_triple(const struct kd_ctx *c,size_t q,size_t lo,size_t hi,ui
         int clobbered=0;
         for(size_t z=loaded;z<q;z+=4) clobbered|=dj_writes(kd_word(c,z),k);
         if(clobbered) continue;
-        if(a==31) { if(dj_kernel_peers(c,from,hi,k,peers)<2) continue; }
+        if(a==31) { if(dj_kernel_peers(c,from,hi,k,peers,0,0)<2) continue; }
         else if(!dj_compares(c,from,hi,k,a) || !dj_compares(c,from,hi,k,b)) continue;
         *seen=at;return 1;
     }
@@ -282,9 +283,43 @@ static uint64_t dj_kernel_task(const struct kd_ctx *c) {
     }
     return found;
 }
+/* iOS 10.3 has no TF_PLATFORM test: `cmp victim,kernel_task; b.eq far`, where
+ * `far: mrs xC,tpidr_el1; ldr xC,[xC,#task]; ...; cmp xC,kernel_task; b.eq back`. */
+static size_t dj_task_conversion_103(const struct kd_ctx *c,size_t *sites,size_t cap) {
+    size_t count=0;uint64_t global=UINT64_MAX;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+0x10+3)&~(size_t)3;p+8<=r->off+r->size;p+=4) {
+            unsigned a,b;uint32_t br=kd_word(c,p+4),adrp=kd_word(c,p-8),ldr=kd_word(c,p-4);
+            if((br&0xff00001f)!=0x54000000 || !dj_cmp_regs(kd_word(c,p),&a,&b) || a==31) continue;
+            if((adrp&0x9f000000)!=0x90000000 || (ldr&0xffc00000)!=0xf9400000 || ((ldr>>5)&31)!=(adrp&31) || (ldr&31)!=b) continue;
+            uint64_t at=(kd_va(c,p-8)&~UINT64_C(4095))+(uint64_t)(kd_signed(((uint64_t)(adrp>>5)&0x7ffff)<<2|((adrp>>29)&3),21)*4096)+((ldr>>10)&0xfff)*8;
+            size_t t=kd_branch(c,p+4),end;
+            if(t==KD_NONE || !kd_exec_bounds(c,t,NULL,&end) || end-t<32) continue;
+            uint32_t mrs=kd_word(c,t),task=kd_word(c,t+4);
+            if((mrs&0xffffffe0)!=0xd538d080 || (task&0xffc00000)!=0xf9400000 ||
+               ((task>>5)&31)!=(mrs&31) || (task&31)!=(mrs&31)) continue;
+            for(size_t q=t+8;q<=t+16;q+=4) {
+                unsigned n,m;
+                if(!dj_cmp_regs(kd_word(c,q),&n,&m)) continue;
+                if((n!=(mrs&31) && n!=31) || kd_word(c,q+4)>>24!=0x54 || (kd_word(c,q+4)&31) || kd_branch(c,q+4)!=p+8) break;
+                if((global!=UINT64_MAX && global!=at) || count==cap) return 0;
+                global=at;sites[count++]=q;
+                break;
+            }
+        }
+    }
+    /* convert_port_to_task and two other converters inline it. */
+    return count==3?count:0;
+}
 /* task_conversion_eval: forcing `caller == victim` makes every caller allowed. */
 static int dj_task_conversion(struct kd_ctx *c) {
     uint64_t global=dj_kernel_task(c),at;size_t sites[32],count=0;
+    if(global==UINT64_MAX && c->xnu==3789 && (count=dj_task_conversion_103(c,sites,32))) {
+        for(size_t i=0;i<count;i++) if(kd_add_word(c,sites[i],0xeb1f03ff,"task_conversion_eval caller == kernel_task")) return -1;
+        return 0;
+    }
     if(global==UINT64_MAX) {
         if(jb_before_task_conversion(c->xnu,c->buf,c->len)) { kp_absent("This XNU generation predates task_conversion_eval");return 0; }
         return kp_unsupported("No unique kernel_task global in task_conversion_eval");
@@ -400,10 +435,12 @@ static int dj_rootfs_remount(struct kd_ctx *c) {
             }
             /* A patched `b ok` directly follows the ROOTFS test, or the `orr #MNT_UPDATE`, and precedes EPERM. */
             if(rootfs==KD_NONE || (da_b(w) && (!dj_eperm(kd_word(c,p+4)) ||
-               !(far || p-rootfs==4 || (p-rootfs==8 && (kd_word(c,p-4)&0x7f800000)==0x32000000))))) continue;
+               !(far || p-rootfs==4 || (p-rootfs<=0x14 && (kd_word(c,p-4)&0xffe0fc00)==0x1a800000) || (p-rootfs==8 && (kd_word(c,p-4)&0x7f800000)==0x32000000))))) continue;
             /* PAC authentication of vp->v_mount can separate the two tests. */
             for(size_t q=rootfs-4;q>=rootfs-0x48;q-=4) if(dj_tb(kd_word(c,q),0,0)) { vroot=q;break; }
             if(vroot==KD_NONE) continue;
+            /* vp->v_flag and the mount flags are both live, so they never share a register. */
+            if(!da_b(w) && !zr && (kd_word(c,vroot)&31)==(w&31)) continue;
             if(da_b(w) && kd_branch(c,p)<=p) continue;
             if(found[far]!=KD_NONE) ambiguous[far]=1;
             found[far]=p;
@@ -721,14 +758,36 @@ static int dj_wx_test(const struct kd_ctx *c,size_t q,unsigned p) {
     if((w&0x9fe0fc00)==0x0a200000 && ((w>>16)&31)==p) return 1;          /* bic[s] wD,wM,wP (M = 6) */
     return 0;
 }
+/* A W^X test whose `b.ne` jumps just past the strip at q; spills, copies and
+ * the log call in between hide which register was tested. */
+static int dj_wx_skips(const struct kd_ctx *c,size_t fn,size_t q) {
+    for(size_t z=q>fn+0x180?q-0x180:fn;z<q;z+=4) {
+        uint32_t w=kd_word(c,z);
+        int test=(w&0xfffffc00)==0x121f0400 || (w&0xffe0ffe0)==0x2a2003e0; /* and wX,wS,#6; mvn wX,wS */
+        if((w&0xffe0fc1f)==0x6a20001f)                                     /* mov wM,#6; bics wzr,wM,wS */
+            for(size_t y=z>fn+0x100?z-0x100:fn;y<z;y+=4) test|=kd_word(c,y)==(0x528000c0|((w>>5)&31));
+        if(!test) continue;
+        for(size_t b=z+4;b<z+20 && b<q;b+=4) {
+            size_t to=kd_branch(c,b);
+            if((kd_word(c,b)&0xff00001f)==0x54000001 && to!=KD_NONE && to>q && to<=q+0x180) return 1;
+        }
+    }
+    return 0;
+}
+/* iOS 11: `tst wP,#4; ccmp wJ,#0,#0,ne; and wX,wP,#~4; csel wX,wP,wX,ne`. */
+static int dj_wx_select(const struct kd_ctx *c,size_t fn,size_t q) {
+    uint32_t w=kd_word(c,q);unsigned d=w&31,p=(w>>5)&31;
+    return q>=fn+12 && (kd_word(c,q-8)==(0x721e001f|(p<<5)) || kd_word(c,q-12)==(0x721e001f|(p<<5))) && (kd_word(c,q-4)&0xfffffc1f)==0x7a401800 &&
+           (kd_word(c,q+4)&0xffffffe0)==(0x1a801000|(d<<16)|(p<<5));
+}
 static size_t dj_wx_strips(const struct kd_ctx *c,size_t fn,size_t limit,size_t *out,size_t cap) {
     size_t count=0,end;
     if(!kd_exec_bounds(c,fn,NULL,&end)) return 0;
     if(end>fn+limit) end=fn+limit;
     for(size_t q=fn;q+4<=end;q+=4) {
-        uint32_t w=kd_word(c,q);unsigned t,p;
-        if((w&0xfffffc00)==0x121d7800) { t=w&31;p=(w>>5)&31; }
-        else if((w&0xfffffc00)==0x2a1f0000) { t=w&31;p=(w>>5)&31; }  /* already patched */
+        uint32_t w=kd_word(c,q);unsigned p;
+        if((w&0xfffffc00)==0x121d7800) p=(w>>5)&31;
+        else if((w&0xfffffc00)==0x2a1f0000) p=(w>>5)&31;  /* already patched */
         else continue;
         int tested=0;
         /* A W^X log call can sit between the test and the strip. */
@@ -740,8 +799,8 @@ static size_t dj_wx_strips(const struct kd_ctx *c,size_t fn,size_t limit,size_t 
             if((v&0xfff8001f)==(0x36080000|p) && (to=kd_branch(c,z))!=KD_NONE && to>q) skips|=2;
             if((v&0xfff8001f)==(0x36100000|p) && (to=kd_branch(c,z))!=KD_NONE && to>q) skips|=4;
         }
+        if(!tested && skips!=6) tested=dj_wx_skips(c,fn,q) || dj_wx_select(c,fn,q);
         if(!tested && skips!=6) continue;
-        (void)t;
         if(count<cap) out[count++]=q;
     }
     return count;
@@ -856,6 +915,23 @@ static int dj_cs_invalid_page(struct kd_ctx *c) {
     }
     return sites?0:kp_unsupported("No validated vm_fault_enter guard or cs_invalid_page");
 }
+/* iOS 15+: vm_fault_enter calls `cs_invalid_page(vaddr,&cs_killed)`, then `cbz w0,<allow>`,
+ * ahead of its "rejecting invalid page" log. Returns that call, or KD_NONE. */
+static size_t dj_cs_invalid_page_call(const struct kd_ctx *c) {
+    size_t s=kd_string(c,"CODE SIGNING: process %d[%s]: rejecting invalid page"),ref,hit=KD_NONE;
+    if(s==KD_NONE || (ref=kd_xref(c,0,c->len,s))==KD_NONE || ref<0x2000 || kd_xref(c,ref+4,c->len,s)!=KD_NONE) return KD_NONE;
+    for(size_t p=ref-0x1800;p<ref;p+=4) {
+        uint32_t sub=kd_word(c,p-4),call=kd_word(c,p),n=(sub>>10)&0xfff;
+        if((sub&0xffc003ff)!=0xd10003a1 || n>0xff || (kd_word(c,p+4)&0xff00001f)!=0x34000000 ||
+           ((call&0xfc000000)!=0x94000000 && call!=0x52800000)) continue;
+        int cleared=0;
+        for(size_t q=p-8;q>=p-0x30;q-=4) cleared|=kd_word(c,q)==(0xb80003bf|(((0x200-n)&0x1ff)<<12));
+        if(!cleared) continue;
+        if(hit!=KD_NONE) return KD_NONE;
+        hit=p;
+    }
+    return hit;
+}
 static int dj_vm_fault_cs(struct kd_ctx *c) {
     size_t site=KD_NONE;
     for(size_t i=0;i<c->region_count;i++) {
@@ -898,7 +974,10 @@ static int dj_vm_fault_cs(struct kd_ctx *c) {
             site=hit;
         }
     }
-    if(site==KD_NONE) return dj_cs_invalid_page(c);
+    if(site==KD_NONE) {
+        size_t call=c->xnu>=8019?dj_cs_invalid_page_call(c):KD_NONE;
+        return call==KD_NONE?dj_cs_invalid_page(c):kd_add_word(c,call,0x52800000,"vm_fault_enter cs_invalid_page call");
+    }
     uint32_t w=kd_word(c,site);
     return kd_add_word(c,site,dj_never_taken(w)?w:dj_never(w),"vm_fault_enter cs_bypass guard");
 }
@@ -1086,16 +1165,16 @@ static int dj_panic_guard(struct kd_ctx *c,const char *needle,const char *name) 
     }
     return blocks;
 }
-/* APFS on sealed system volumes (iOS 15+): booting the live filesystem panics
- * "Rooting from the live fs of a sealed volume is not allowed", and a modified
+/* APFS on sealed system volumes (iOS 14+): booting the live filesystem panics
+ * "Rooting from the live fs of a sealed volume is not allowed" (iOS 15+), and a modified
  * system volume panics "root volume seal is broken". */
 static int dj_apfs_sealed_livefs(struct kd_ctx *c) {
-    if(c->xnu<8019) { kp_absent("This kernel predates sealed system volumes");return 0; }
+    if(c->xnu<7195) { kp_absent("This kernel predates sealed system volumes");return 0; }
     int a=dj_panic_guard(c,"Rooting from the live fs of a sealed volume","APFS sealed live-fs root panic");
     if(a<0) return -1;
     int b=dj_panic_guard(c,"root volume seal is broken","APFS root seal broken panic");
     if(b<0) return -1;
-    if(!a || !b) return kp_unsupported("No validated APFS sealed-volume panic");
+    if((!a && c->xnu>=8019) || !b) return kp_unsupported("No validated APFS sealed-volume panic");
     return 0;
 }
 
@@ -1194,6 +1273,16 @@ static int dj_csops(struct kd_ctx *c) {
     return 0;
 }
 
+/* Epilogue, an optional arm64e `autibsp; eor x16,x30,x30,lsl#1; tbz x16,#62; brk` LR check, then a tail call. */
+static int dj_epilogue_tail(const struct kd_ctx *c,size_t p) {
+    for(size_t q=p;q<p+36;q+=4) {
+        uint32_t w=kd_word(c,q);
+        if(da_b(w)) return 1;
+        if((w&0xffc00000)!=0xa9400000 && (w&0xffc00000)!=0xa8c00000 && (w&0xff0003ff)!=0x910003ff &&
+           w!=0xd50323ff && w!=0xca1e07d0 && (w&0xffffe01f)!=0xb6f00010 && (w&0xffe0001f)!=0xd4200000) return 0;
+    }
+    return 0;
+}
 /* Sandbox's syscall-filter setter tail-calls proc_set_syscall_filter_mask(p,
  * which, mask, masklen[which]): `adrp x8; add x8; ldr x8,[x8,wW,xtw #3];
  * ldr w3,[x8]; mov x0,xP; mov x1,xW; mov x2,xM; ...; b`. A NULL mask means
@@ -1210,17 +1299,22 @@ static int dj_protobox(struct kd_ctx *c) {
                (l&0xffe01fff)!=0xf8601908 || ((l>>13)&3)!=2 || kd_word(c,p+12)!=0xb9400103) continue;
             uint32_t x0=kd_word(c,p+16),x1=kd_word(c,p+20),x2=kd_word(c,p+24);
             if((x0&0xffe0ffff)!=0xaa0003e0 || x1!=(0xaa0003e1|((l>>16)&31)<<16) || (x2&0xffe0ffff)!=0xaa0003e2) continue;
-            int tail=0;
-            /* Epilogue, then an arm64e `autibsp; eor x16,x30,x30,lsl#1; tbz x16,#62; brk` LR check. */
-            for(size_t q=p+28;q<p+64 && !tail;q+=4) {
-                uint32_t w=kd_word(c,q);
-                if(da_b(w)) tail=1;
-                else if((w&0xffc00000)!=0xa9400000 && (w&0xffc00000)!=0xa8c00000 && (w&0xff0003ff)!=0x910003ff &&
-                        w!=0xd50323ff && w!=0xca1e07d0 && (w&0xffffe01f)!=0xb6f00010 && (w&0xffe0001f)!=0xd4200000) break;
-            }
-            if(!tail) continue;
+            if(!dj_epilogue_tail(c,p+28)) continue;
             if(site!=KD_NONE) return kp_unsupported("Ambiguous Sandbox syscall-filter setter");
             site=p+24;
+        }
+    }
+    /* iOS 26.0 bounds-checks the masklen pointer first: `csel x10,..; ldr x8,[x10]; ldr w3,[x8]`. */
+    for(size_t i=0;i<c->region_count && c->xnu>=12377;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable || site!=KD_NONE) continue;
+        for(size_t p=(r->off+7)&~(size_t)3;p+0x44<=r->off+r->size;p+=4) {
+            uint32_t sel=kd_word(c,p-4),l=kd_word(c,p),x0=kd_word(c,p+8),x1=kd_word(c,p+12),x2=kd_word(c,p+16);
+            if(kd_word(c,p+4)!=0xb9400103 || (l&0xfffffc1f)!=0xf9400008 || (sel&0xffe00c00)!=0x9a800000 || (sel&31)!=((l>>5)&31) ||
+               (x0&0xffe0ffff)!=0xaa0003e0 || (x1&0xffe0ffff)!=0xaa0003e1 || (x2&0xffe0ffff)!=0xaa0003e2) continue;
+            if(!dj_epilogue_tail(c,p+20)) continue;
+            if(site!=KD_NONE) return kp_unsupported("Ambiguous Sandbox syscall-filter setter");
+            site=p+16;
         }
     }
     if(site==KD_NONE) {
@@ -1297,11 +1391,27 @@ static int dj_cave_region(const struct kd_ctx *c,size_t header,size_t *lo,size_t
     }
     return *hi>*lo;
 }
+/* Before iOS 10 `__TEXT` holds both the Mach-O header and the code, so the
+ * padding between the load commands and the first section is executable. */
+static int dj_header_gap(const struct kd_ctx *c,size_t *lo,size_t *hi) {
+    uint32_t n=kd_word(c,16);
+    size_t p=32,end=p+kd_word(c,20),first=KD_NONE;
+    if(c->xnu>=3789 || end>c->len) return 0;
+    for(uint32_t i=0;i<n && p+8<=end;i++) {
+        uint32_t size=kd_word(c,p+4);
+        if(size<8 || size>end-p) return 0;
+        if(kd_word(c,p)==0x19 && size>=152 && !memcmp(c->buf+p+8,"__TEXT\0",7) && !kd_u64(c->buf+p+40) &&
+           (kd_word(c,p+60)&4) && !memcmp(c->buf+p+72,"__text\0",7)) first=kd_word(c,p+72+48);
+        p+=size;
+    }
+    if(first==KD_NONE || first>c->len || end+0x40>=first) return 0;
+    *lo=(end+0x3f)&~(size_t)0x3f;*hi=first;return 1;
+}
 /* Place position-independent code in the cave: reuse an identical copy left by
  * a previous run, else the first zero span no planned edit uses. */
 static size_t dj_cave_put(const struct kd_ctx *c,const uint32_t *code,size_t n,const char *name) {
     size_t lo=0,hi=0,bytes=n*4,at=KD_NONE;
-    if(!dj_cave_region(c,0,&lo,&hi) || hi-lo<bytes) return KD_NONE;
+    if((!dj_cave_region(c,0,&lo,&hi) || hi-lo<bytes) && (!dj_header_gap(c,&lo,&hi) || hi-lo<bytes)) return KD_NONE;
     for(size_t p=lo;p+bytes<=hi && at==KD_NONE;p+=4) {
         size_t k=0;
         while(k<n && kd_word(c,p+4*k)==code[k]) k++;

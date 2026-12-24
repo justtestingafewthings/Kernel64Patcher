@@ -736,6 +736,42 @@ static size_t pr_literal(const struct wk_image *im,size_t p,unsigned *rd) {
     if(q==SIZE_MAX || q+4>im->len) return SIZE_MAX;
     *rd=(h>>8)&7;return q;
 }
+/* The version failure result built without a literal: iOS 7 `movs rR,#5; movt
+ * rR,#0x2000`, or iOS 10 `ldr rA,[sp,#x]; adds|subs rR,rA,#n` from a spilled
+ * base. Returns the instruction to patch and its replacement, or SIZE_MAX. */
+static size_t pr_computed(const struct wk_image *im,const struct np_function *f,size_t site,uint32_t *value,uint16_t *fixed) {
+    uint16_t h=wk_u16(im,site),n=wk_u16(im,site+2);int kind;
+    if((h&0xf800)==0x2000) {
+        unsigned r=(h>>8)&7;
+        if(n!=0xf2c2 || wk_u16(im,site+4)!=r<<8) return SIZE_MAX;
+        size_t next=site+6;
+        if(wk_u16(im,next)==(0x4600|r<<3)) next+=2; /* iOS 6 shares `mov r0,rR` */
+        (void)wk_branch(im,next,&kind);
+        if(kind!=2) return SIZE_MAX;
+        *value=0x20000000u|(h&255);*fixed=(uint16_t)((h&0xff00)|(PR_UNFORMATTED&255));
+        return site;
+    }
+    (void)wk_branch(im,site+4,&kind);
+    if((h&0xf800)!=0x9800 || (n&0xfc00)!=0x1c00 || ((n>>3)&7)!=((h>>8)&7) || kind!=2) return SIZE_MAX;
+    uint32_t base=0;int stores=0;
+    for(size_t p=f->start;p<f->end;p+=wk_width(im,p)) {
+        uint16_t s=wk_u16(im,p);unsigned rd;size_t lit=SIZE_MAX;
+        if((s&0xf800)!=0x9000 || (s&255)!=(h&255)) continue;
+        for(size_t q=f->start;q<p;q+=wk_width(im,q)) {
+            size_t l=pr_literal(im,q,&rd);
+            if(l!=SIZE_MAX && rd==((s>>8)&7u)) lit=l;
+        }
+        if(lit==SIZE_MAX || stores++) return SIZE_MAX;
+        base=read_le32(im->b+lit);
+    }
+    if(!stores) return SIZE_MAX;
+    uint32_t add=(n>>6)&7;
+    *value=(n&0x200)?base-add:base+add;
+    int32_t delta=(int32_t)(PR_UNFORMATTED-base);
+    if(delta<-7 || delta>7) return SIZE_MAX;
+    *fixed=(uint16_t)((n&0xfc3f)|(delta<0?0x200|(unsigned)-delta<<6:(unsigned)delta<<6));
+    return site+2;
+}
 static int wk_ppn_reformat(struct wk_image *im) {
     struct np_function f={0};size_t ref,site=SIZE_MAX,p;unsigned rd;
     int r=np_reference(im,"[NAND] %s:%d Device version %d unsupported",&f,&ref,1);
@@ -747,10 +783,15 @@ static int wk_ppn_reformat(struct wk_image *im) {
         if(np_call_at(im,p,0,&c)) { site=p+c.width;break; }
     }
     if(site==SIZE_MAX) return kp_unsupported("PPN signature version diagnostic call not found");
+    uint32_t v;uint16_t fixed;size_t at=pr_computed(im,&f,site,&v,&fixed);
+    if(at!=SIZE_MAX && (v==PR_UNSUPPORTED || v==PR_UNFORMATTED)) {
+        const unsigned char b[2]={(unsigned char)fixed,(unsigned char)(fixed>>8)};
+        return kp_add(at,wk_va(im,at),b,2,"Treat a too-new PPN NAND signature as unformatted media",0);
+    }
     size_t lit=pr_literal(im,site,&rd);int kind;
     (void)wk_branch(im,site+2,&kind);
     if(lit==SIZE_MAX || rd || kind!=2) return kp_unsupported("PPN signature version result load not found");
-    uint32_t v=read_le32(im->b+lit);
+    v=read_le32(im->b+lit);
     if(v==PR_UNFORMATTED) {
         kp.results[kp.active].status=KP_ALREADY;
         kp.results[kp.active].reason="PPN signature version failure already returns no signature";
@@ -763,6 +804,11 @@ static int wk_ppn_reformat(struct wk_image *im) {
         if(q==SIZE_MAX || rd || read_le32(im->b+q)!=PR_UNFORMATTED) continue;
         if(want!=SIZE_MAX && want!=q) return kp_unsupported("WMR_Start no-signature result is ambiguous");
         want=q;
+    }
+    /* iOS 8-9 keep the no-signature path after the function's epilogue. */
+    for(p=f.end;want==SIZE_MAX && p<f.end+0x100 && p+4<=im->len;p+=wk_width(im,p)) {
+        size_t q=pr_literal(im,p,&rd),to=wk_branch(im,p+2,&kind);
+        if(q!=SIZE_MAX && !rd && kind==2 && to>=f.start && to<f.end && read_le32(im->b+q)==PR_UNFORMATTED) want=q;
     }
     if(want==SIZE_MAX) return kp_unsupported("WMR_Start no-signature result literal not found");
     uint32_t base=(wk_va(im,site)+4)&~3u,to=wk_va(im,want);

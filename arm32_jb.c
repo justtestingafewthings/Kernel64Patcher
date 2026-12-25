@@ -979,6 +979,24 @@ static int wj_lwvm_rw(struct wk_image *im) {
         if(wj_data_word(im,"LwVM PE_i_can_has_kernel_configuration import",p,gadget)) return -1;
         slots++;
     }
+    /* iOS 10 _mapForIO also checks the partition lock byte (ldrb.w r0,[r0,#0x20]; cbz r0) after the config test */
+    size_t s=wk_string(im,"LwVM::%s - failed to map I/O to partition!",1);
+    for(size_t m=0;m<im->nmodules && s!=SIZE_MAX;m++) {
+        if(!wk_in(im->modules[m].strings,s,1)) continue;
+        struct wk_range t=im->modules[m].text;
+        for(size_t p=(t.start+1)&~(size_t)1;p+40<=t.end;p+=2) {
+            if(wk_u16(im,p)!=0xf010 || wk_u16(im,p+2)!=0x0f01 || (wk_u16(im,p+4)&0xff00)!=0xd000) continue;
+            for(size_t q=p+6;q<=p+30;q+=2) {
+                uint16_t c=wk_u16(im,q+4);
+                if(wk_u16(im,q)!=0xf890 || wk_u16(im,q+2)!=0x0020 || (c&0xfd00)!=0xb100 || (c&7)) continue;
+                static const unsigned char zero[4]={0x00,0x20,0x00,0xbf};
+                if(kp_add(q,wk_va(im,q),zero,4,"LwVM _mapForIO partition write lock",0)) return -1;
+                slots++;
+                break;
+            }
+        }
+        break;
+    }
     /* The import is the check: LwVM before iOS 9.3.2 / watchOS 2.2 has neither. */
     if(!slots) kp_absent("LwVM does not gate system-partition writes on this kernel");
     return 0;

@@ -161,7 +161,10 @@ static int kp_finish(int result) {
         }
         return -1;
     }
-    if(r->matches) r->status=r->changes?KP_PLANNED:KP_ALREADY;
+    if(r->matches) {
+        if(r->status==KP_ABSENT) r->reason=NULL;
+        r->status=r->changes?KP_PLANNED:KP_ALREADY;
+    }
     else if(r->status!=KP_ABSENT && r->status!=KP_ALREADY) {
         r->status=KP_FAILED;r->reason="Finder produced no validated result";return -1;
     }

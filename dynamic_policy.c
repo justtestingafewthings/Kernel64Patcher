@@ -166,6 +166,47 @@ static int dp_cs_block(const struct kd_ctx *c,size_t cse[3],size_t lv[2]) {
     }
     return found;
 }
+/* iOS 9-11 inline cs_enforcement() as 1, so parse_machfile (the ubc_cs_blob_get
+ * caller) still returns LOAD_FAILURE for no signature or a bad initial page. */
+static int dp_loader_cs(struct kd_ctx *c) {
+    size_t get=dp_symbol(c,"_ubc_cs_blob_get");
+    if(get==KD_NONE) return kp_unsupported("No ubc_cs_blob_get symbol for the Mach-O loader checks");
+    size_t loader=KD_NONE,none=KD_NONE,page=KD_NONE;
+    for(size_t i=0;i<c->region_count;i++) {
+        const struct kd_region *r=&c->regions[i];
+        if(!r->executable) continue;
+        for(size_t p=(r->off+3)&~(size_t)3;p+4<=r->off+r->size;p+=4) {
+            uint32_t call=kd_word(c,p);
+            if((call&0xfc000000)!=0x94000000 ||
+               kd_offset(c,kd_va(c,p)+kd_signed(call&0x3ffffff,26)*4)!=get) continue;
+            size_t fn=kd_function(c,p),a=KD_NONE,v=KD_NONE,end;
+            if(fn==KD_NONE || fn==loader || !kd_exec_bounds(c,p,NULL,&end)) continue;
+            for(size_t q=fn;q<p+0x1000 && q+12<=end;q+=4) {
+                uint32_t w=kd_word(c,q),set=kd_word(c,q+4);
+                unsigned n=(w>>5)&31;
+                if((w&0xfffffc1f)==0x7100001f && (set==(0x1a9f17e0|n) || set==(0x52800000|n)) &&
+                   kd_word(c,q+8)==(0x531e7400|n<<5|n) && kd_function(c,q)==fn) {
+                    if(a!=KD_NONE) return kp_unsupported("Ambiguous Mach-O loader signature requirement");
+                    a=q+4;
+                }
+                n=w&31;
+                if((w&0xfffffc00)==0x121f7800 && ((w>>5)&31)==n &&
+                   (kd_word(c,q+4)&0xffc0001f)==(0xb9000000|n) && kd_function(c,q)==fn) {
+                    uint32_t m=kd_word(c,q+8);
+                    if((m&0xffffffe0)!=0x321e03e0 && (m&0xffffffe0)!=0x52800080 && (m&0xffffffe0)!=0x52800000) continue;
+                    if(v!=KD_NONE) return kp_unsupported("Ambiguous Mach-O loader initial page check");
+                    v=q+8;
+                }
+            }
+            if(a==KD_NONE || v==KD_NONE) continue;
+            if(loader!=KD_NONE) return kp_unsupported("Several Mach-O loader candidates");
+            loader=fn;none=a;page=v;
+        }
+    }
+    if(loader==KD_NONE) return kp_unsupported("No Mach-O loader code-signature checks");
+    if(kd_add_word(c,none,0x52800000|(kd_word(c,none)&31),"Mach-O loader signature requirement")) return -1;
+    return kd_add_word(c,page,0x52800000|(kd_word(c,page)&31),"Mach-O loader initial page check");
+}
 /* Exported policy predicates are constant `mov w0,#1; ret` on these kernels. */
 static int dp_policy(struct kd_ctx *c,enum kp_id id) {
     static const char *const cse[]={"_cs_enforcement","_cs_process_enforcement","_cs_process_global_enforcement",
@@ -184,6 +225,7 @@ static int dp_policy(struct kd_ctx *c,enum kp_id id) {
         if(kd_add_word(c,mov,0x52800000,names[i])) return -1;
         found++;
     }
+    if(found && id==KP_CS_ENFORCEMENT && c->xnu>=3247 && c->xnu<4903) return dp_loader_cs(c);
     if(found) return 0;
     size_t enf[3],lvs[2];
     if(c->xnu>=4903 && dp_cs_block(c,enf,lvs)) {

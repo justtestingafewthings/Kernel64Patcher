@@ -166,45 +166,58 @@ static int dp_cs_block(const struct kd_ctx *c,size_t cse[3],size_t lv[2]) {
     }
     return found;
 }
-/* iOS 9-11 inline cs_enforcement() as 1, so parse_machfile (the ubc_cs_blob_get
- * caller) still returns LOAD_FAILURE for no signature or a bad initial page. */
+/* No-signature LOAD_FAILURE: iOS 8 `mov #4; cbz`, 9-18 `cset eq; lsl #2`, 26+ `mov #4; csel`. */
+static int dp_loader_none(const struct kd_ctx *c,size_t q,size_t *at,uint32_t *with) {
+    uint32_t w=kd_word(c,q),x=kd_word(c,q+4),y=kd_word(c,q+8);
+    unsigned g=(w>>5)&31,m=x&31,d=y&31;
+    if((w&0xfffffc1f)==0x7100001f) {
+        if((x==(0x1a9f17e0|g) || x==(0x52800000|g)) && y==(0x531e7400|g<<5|g)) {
+            *at=q+4;*with=0x52800000|g;return 1;
+        }
+        if(((x&0xffffffe0)==0x321e03e0 || (x&0xffffffe0)==0x52800080) &&
+           (y==(0x1a9f0000|m<<5|d) || y==(0x52800000|d))) {
+            *at=q+8;*with=0x52800000|d;return 1;
+        }
+        return 0;
+    }
+    unsigned a=y&31,b=kd_word(c,q+12)&31;
+    if(((w&0xffffffe0)==0x321e03e0 || (w&0xffffffe0)==0x52800080) &&
+       ((x&0xff000000)==0x34000000 || x==0xd503201f) && (x==0xd503201f || (x&31)!=(w&31)) &&
+       (y&0xffc003e0)==0xf94003e0 && (kd_word(c,q+12)&0xffc003e0)==(0x39400000|a<<5) &&
+       kd_word(c,q+16)==(0x721f001f|b<<5)) {
+        *at=q+4;*with=0xd503201f;return 1;
+    }
+    return 0;
+}
+/* iOS 8.4+ inline cs_enforcement() as 1, so parse_machfile rejects unsigned and bad-page code. */
 static int dp_loader_cs(struct kd_ctx *c) {
-    size_t get=dp_symbol(c,"_ubc_cs_blob_get");
-    if(get==KD_NONE) return kp_unsupported("No ubc_cs_blob_get symbol for the Mach-O loader checks");
-    size_t loader=KD_NONE,none=KD_NONE,page=KD_NONE;
+    size_t page=KD_NONE,none=KD_NONE;uint32_t with=0;
     for(size_t i=0;i<c->region_count;i++) {
         const struct kd_region *r=&c->regions[i];
         if(!r->executable) continue;
-        for(size_t p=(r->off+3)&~(size_t)3;p+4<=r->off+r->size;p+=4) {
-            uint32_t call=kd_word(c,p);
-            if((call&0xfc000000)!=0x94000000 ||
-               kd_offset(c,kd_va(c,p)+kd_signed(call&0x3ffffff,26)*4)!=get) continue;
-            size_t fn=kd_function(c,p),a=KD_NONE,v=KD_NONE,end;
-            if(fn==KD_NONE || fn==loader || !kd_exec_bounds(c,p,NULL,&end)) continue;
-            for(size_t q=fn;q<p+0x1000 && q+12<=end;q+=4) {
-                uint32_t w=kd_word(c,q),set=kd_word(c,q+4);
-                unsigned n=(w>>5)&31;
-                if((w&0xfffffc1f)==0x7100001f && (set==(0x1a9f17e0|n) || set==(0x52800000|n)) &&
-                   kd_word(c,q+8)==(0x531e7400|n<<5|n) && kd_function(c,q)==fn) {
-                    if(a!=KD_NONE) return kp_unsupported("Ambiguous Mach-O loader signature requirement");
-                    a=q+4;
-                }
-                n=w&31;
-                if((w&0xfffffc00)==0x121f7800 && ((w>>5)&31)==n &&
-                   (kd_word(c,q+4)&0xffc0001f)==(0xb9000000|n) && kd_function(c,q)==fn) {
-                    uint32_t m=kd_word(c,q+8);
-                    if((m&0xffffffe0)!=0x321e03e0 && (m&0xffffffe0)!=0x52800080 && (m&0xffffffe0)!=0x52800000) continue;
-                    if(v!=KD_NONE) return kp_unsupported("Ambiguous Mach-O loader initial page check");
-                    v=q+8;
-                }
+        size_t end=r->off+r->size;
+        for(size_t q=((r->off+3)&~(size_t)3)+0x400;q+12<=end;q+=4) {
+            uint32_t w=kd_word(c,q),m=kd_word(c,q+8);unsigned n=w&31;
+            if((w&0xfffffc00)!=0x121f7800 || ((w>>5)&31)!=n ||
+               (kd_word(c,q+4)&0xffc0001f)!=(0xb9000000|n) ||
+               ((m&0xffffffe0)!=0x321e03e0 && (m&0xffffffe0)!=0x52800080 && (m&0xffffffe0)!=0x52800000)) continue;
+            int entered=0;
+            for(size_t b=q-0x400;b<q-8 && !entered;b+=4) entered=kd_branch(c,b)==q-8;
+            if(!entered) continue;
+            size_t at=KD_NONE;uint32_t word=0;
+            for(size_t p=q+12;p<q+0x1000 && p+20<=end;p+=4) {
+                size_t a;uint32_t v;
+                if(!dp_loader_none(c,p,&a,&v)) continue;
+                if(at!=KD_NONE) return kp_unsupported("Ambiguous Mach-O loader signature requirement");
+                at=a;word=v;
             }
-            if(a==KD_NONE || v==KD_NONE) continue;
-            if(loader!=KD_NONE) return kp_unsupported("Several Mach-O loader candidates");
-            loader=fn;none=a;page=v;
+            if(at==KD_NONE) continue;
+            if(page!=KD_NONE) return kp_unsupported("Several Mach-O loader code-signature checks");
+            page=q+8;none=at;with=word;
         }
     }
-    if(loader==KD_NONE) return kp_unsupported("No Mach-O loader code-signature checks");
-    if(kd_add_word(c,none,0x52800000|(kd_word(c,none)&31),"Mach-O loader signature requirement")) return -1;
+    if(page==KD_NONE) return kp_unsupported("No Mach-O loader code-signature checks");
+    if(kd_add_word(c,none,with,"Mach-O loader signature requirement")) return -1;
     return kd_add_word(c,page,0x52800000|(kd_word(c,page)&31),"Mach-O loader initial page check");
 }
 /* Exported policy predicates are constant `mov w0,#1; ret` on these kernels. */
@@ -225,14 +238,14 @@ static int dp_policy(struct kd_ctx *c,enum kp_id id) {
         if(kd_add_word(c,mov,0x52800000,names[i])) return -1;
         found++;
     }
-    if(found && id==KP_CS_ENFORCEMENT && c->xnu>=3247 && c->xnu<4903) return dp_loader_cs(c);
-    if(found) return 0;
+    int loader=id==KP_CS_ENFORCEMENT && c->xnu>=2784;
+    if(found) return loader?dp_loader_cs(c):0;
     size_t enf[3],lvs[2];
     if(c->xnu>=4903 && dp_cs_block(c,enf,lvs)) {
         for(unsigned i=0;i<(id==KP_CS_ENFORCEMENT?3u:2u);i++)
             if(id==KP_CS_ENFORCEMENT?kd_add_word(c,enf[i],0x52800000,"code-signing enforcement predicate"):
                                      kd_add_word(c,lvs[i],0x52800000,"library-validation predicate")) return -1;
-        return 0;
+        return loader?dp_loader_cs(c):0;
     }
     if(named || c->xnu>=4903) return kp_unsupported("No unique code-signing predicate symbol or kern_cs.c predicate block");
     if(id==KP_LIBRARY_VALIDATION) { kp_absent("This kernel has no library-validation policy");return 0; }

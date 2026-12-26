@@ -388,6 +388,133 @@ static int wk_cs_enforcement_bootarg(struct wk_image *im) {
     if(wk_amfi_string(im,"cs_enforcement_disable")==SIZE_MAX) return kp_unsupported("No symbols and no cs_enforcement_disable boot-arg");
     return wk_amfi_bootarg(im,"cs_enforcement_disable","AMFI cs_enforcement_disable boot-arg",(struct wk_range){0,0});
 }
+/* `movs rd,#imm` or `mov(s).w rd,#imm`: the width, or 0. */
+static size_t wk_movi(const struct wk_image *im,size_t p,unsigned *rd,unsigned *imm) {
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
+    if((a&0xf800)==0x2000) { *rd=(a>>8)&7;*imm=a&255;return 2; }
+    if((a&0xffef)==0xf04f && !(b&0xf000)) { *rd=(b>>8)&15;*imm=b&255;return 4; }
+    return 0;
+}
+static int wk_movi_zero(const struct wk_image *im,const char *name,size_t p) {
+    unsigned rd,imm;size_t n=wk_movi(im,p,&rd,&imm);
+    uint16_t a=n==2?(uint16_t)(0x2000|rd<<8):wk_u16(im,p),b=(uint16_t)(rd<<8);
+    unsigned char bytes[4]={(unsigned char)a,(unsigned char)(a>>8),(unsigned char)b,(unsigned char)(b>>8)};
+    return n?wk_add(im,name,p,bytes,n):-1;
+}
+static int wk_ldr_sp(const struct wk_image *im,size_t p,unsigned rt) {
+    uint16_t a=wk_u16(im,p);
+    return ((a&0xf800)==0x9800 && ((a>>8)&7)==rt) || (a==0xf8dd && (wk_u16(im,p+2)>>12)==rt);
+}
+static int wk_cmp0(const struct wk_image *im,size_t p,unsigned *rn) {
+    uint16_t a=wk_u16(im,p);
+    if((a&0xf8ff)==0x2800) { *rn=(a>>8)&7;return 1; }
+    if((a&0xfff0)==0xf1b0 && wk_u16(im,p+2)==0x0f00) { *rn=a&15;return 1; }
+    return 0;
+}
+/* `tst.w rN,#2` or `lsls rN,rN,#30`: the needs_dynlinker test that follows the check. */
+static int wk_dyld_test(const struct wk_image *im,size_t p) {
+    uint16_t a=wk_u16(im,p);
+    return ((a&0xfff0)==0xf010 && wk_u16(im,p+2)==0x0f02) ||
+           ((a&0xffc0)==0x0780 && ((a>>3)&7)==(a&7));
+}
+#define WK_LOADER_WINDOW 0x1000
+/* No-signature LOAD_FAILURE: 1 `it eq; mov rR,#4`, 2 `cmp; beq`, 3 `clz; lsr #5; lsls #2`. */
+static int wk_loader_none(const struct wk_image *im,const size_t *at,size_t n,size_t i,size_t *edit) {
+    size_t p=at[i],lo=i>6?i-6:0;unsigned g,r,imm;int loaded=0,kind;
+    if(wk_cmp0(im,p,&g)) {
+        for(size_t j=lo;j<i;j++) loaded|=wk_ldr_sp(im,at[j],g);
+        if(!loaded || i+1>=n) return 0;
+        for(size_t j=i+1;j<i+4 && j+1<n;j++) {
+            if(wk_u16(im,at[j])!=0xbf08) continue;
+            if(!wk_movi(im,at[j+1],&r,&imm) || (imm!=4 && imm)) return 0;
+            for(size_t k=j+2;k<j+9 && k<n;k++) if(wk_dyld_test(im,at[k])) { *edit=at[j+1];return 1; }
+            return 0;
+        }
+        size_t q=at[i+1],to=wk_branch(im,q,&kind);
+        uint16_t h=wk_u16(im,q);
+        int beq=kind==1 && to>q && ((h&0xff00)==0xd000 || (wk_width(im,q)==4 && (h&0xfbc0)==0xf000));
+        int nop=h==0xbf00 || (h==0xf3af && wk_u16(im,q+2)==0x8000);
+        int four=0,test=0;
+        for(size_t j=lo;j<i;j++) four|=wk_movi(im,at[j],&r,&imm) && imm==4 && r!=g;
+        for(size_t j=i+2;j<i+8 && j<n;j++) test|=wk_dyld_test(im,at[j]);
+        if((!beq && !nop) || !four || !test) return 0;
+        *edit=q;return 2;
+    }
+    uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);unsigned d;
+    if((a&0xfff0)==0xfab0 && (b&0xf0f0)==0xf080 && (b&15)==(a&15)) {
+        d=(b>>8)&15;
+        for(size_t j=lo;j<i;j++) loaded|=wk_ldr_sp(im,at[j],a&15);
+        if(!loaded) return 0;
+    } else if(wk_movi(im,p,&d,&imm)!=4 || imm) return 0;
+    int shift=0,test=0;
+    for(size_t j=i>3?i-3:0;j<i+9 && j<n;j++) test|=wk_dyld_test(im,at[j]);
+    for(size_t j=i+1;j<i+9 && j<n && test;j++) {
+        uint16_t c=wk_u16(im,at[j]),e=wk_u16(im,at[j]+2);
+        shift|=((c&0xffc0)==0x0940 && (c&7)==d && ((c>>3)&7)==d) ||
+               (c==0xea4f && (e&0x70f0)==0x1050 && ((e>>8)&15)==d && (e&15)==d);
+        if(shift && (c&0xffc0)==0x0080 && ((c>>3)&7)==d) { *edit=p;return 3; }
+    }
+    return 0;
+}
+/* Decodes the instructions around p into at[]; gives the index of p. */
+static size_t wk_window(const struct wk_image *im,size_t p,size_t *at,size_t *n) {
+    size_t self=SIZE_MAX;*n=0;
+    for(size_t q=p-WK_LOADER_WINDOW;q<p+WK_LOADER_WINDOW;q+=wk_width(im,q)) {
+        if(q==p) self=*n;
+        at[(*n)++]=q;
+    }
+    return self;
+}
+/* The branch-entered block that clears CS_VALID: gives its only `mov rR,#4`. */
+static size_t wk_page_block(const struct wk_image *im,const size_t *at,size_t bic) {
+    size_t start=bic,mov=SIZE_MAX;int kind;unsigned r,imm,movs=0;
+    for(;;) {
+        if(start==0 || bic-start>8) return SIZE_MAX;
+        (void)wk_branch(im,at[start-1],&kind);
+        if(kind==2) break;
+        start--;
+    }
+    int entered=0;
+    for(size_t j=0;j<start;j++)
+        entered|=wk_branch(im,at[j],&kind)==at[start] && kind==1;
+    for(size_t j=start;j<bic+6;j++) {
+        (void)wk_branch(im,at[j],&kind);
+        if(kind==2) break;
+        if(wk_movi(im,at[j],&r,&imm) && (imm==4 || !imm)) { mov=at[j];movs++; }
+    }
+    return entered && movs==1?mov:SIZE_MAX;
+}
+/* iOS 8.4+ inline cs_enforcement() as 1 into parse_machfile, see dp_loader_cs. */
+static int wk_loader_cs(struct wk_image *im) {
+    static size_t at[WK_LOADER_WINDOW];
+    struct wk_range text=im->modules[0].text;
+    size_t page=SIZE_MAX,none=SIZE_MAX;int kind=0;
+    for(size_t p=text.start+WK_LOADER_WINDOW;p+WK_LOADER_WINDOW<=text.end;p+=2) {
+        uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2),s=wk_u16(im,p+4);
+        unsigned rn=a&15;size_t n,mov,edit,hit=SIZE_MAX;int k=0;
+        if((a&0xfff0)!=0xf020 || b!=(0x0001|rn<<8) ||
+           !(((s&0xf800)==0x6000 && (s&7)==rn) || ((s&0xfff0)==0xf8c0 && (wk_u16(im,p+6)>>12)==rn))) continue;
+        size_t bic=wk_window(im,p,at,&n);
+        if(bic==SIZE_MAX || (mov=wk_page_block(im,at,bic))==SIZE_MAX) continue;
+        for(size_t i=0;i<n;i++) {
+            int got=wk_loader_none(im,at,n,i,&edit);
+            if(!got) continue;
+            if(hit!=SIZE_MAX) return kp_unsupported("Ambiguous Mach-O loader signature requirement");
+            hit=edit;k=got;
+        }
+        if(hit==SIZE_MAX) continue;
+        if(page!=SIZE_MAX) return kp_unsupported("Several Mach-O loader code-signature checks");
+        page=mov;none=hit;kind=k;
+    }
+    if(page==SIZE_MAX) return kp_unsupported("No Mach-O loader code-signature checks");
+    static const char label[]="Mach-O loader signature requirement";
+    static const unsigned char nop16[2]={0x00,0xbf},nop32[4]={0xaf,0xf3,0x00,0x80};
+    const unsigned char zero[4]={0x4f,0xf0,0x00,(unsigned char)((wk_u16(im,none+2)>>8)&15)};
+    size_t w=wk_width(im,none);
+    if(kind==1?wk_movi_zero(im,label,none):wk_add(im,label,none,kind==3?zero:w==2?nop16:nop32,kind==3?4:w))
+        return -1;
+    return wk_movi_zero(im,"Mach-O loader initial page check",page);
+}
 static int wk_policy(struct wk_image *im,enum kp_id id) {
     static const char *const names[]={"_cs_enforcement","_cs_process_enforcement","_cs_process_global_enforcement","_cs_system_enforcement","_cs_require_lv","_cs_system_require_lv"};
     const unsigned char no[4]={0,0x20,0x70,0x47};
@@ -411,6 +538,7 @@ static int wk_policy(struct wk_image *im,enum kp_id id) {
         found++;
     }
     if(!found && id==KP_CS_ENFORCEMENT) return wk_cs_enforcement_bootarg(im);
+    if(id==KP_CS_ENFORCEMENT && im->xnu>=2784) return wk_loader_cs(im);
     if(!found && im->xnu<2782) { kp_absent("Library validation arrived with iOS 8");return 0; }
     if(!found) return kp_unsupported("No validated code-signing policy entry; stripped fallback is unavailable");
     return 0;

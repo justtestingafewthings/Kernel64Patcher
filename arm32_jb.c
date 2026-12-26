@@ -437,6 +437,10 @@ static int wj_movs1(const struct wk_image *im,size_t p) {
     uint16_t a=wk_u16(im,p),b=wk_u16(im,p+2);
     return (a&0xf8ff)==0x2001 || ((a&0xfbef)==0xf04f && (b&0x70ff)==0x0001);
 }
+static unsigned wj_movs1_rd(const struct wk_image *im,size_t p) {
+    uint16_t a=wk_u16(im,p);
+    return (a&0xf800)==0x2000?(a>>8)&7u:(wk_u16(im,p+2)>>8)&15u;
+}
 /* __mac_mount: `tst.w rF,#0x20; bne EPERM` (MNT_UNION), `tst #1; beq` (VROOT),
  * `tst #0x40|#0x4000; beq` (MNT_ROOTFS), `tst.w rF,#1; bne ok; movs rE,#1`. */
 static int wj_rootfs_remount(struct wk_image *im) {
@@ -451,7 +455,9 @@ static int wj_rootfs_remount(struct wk_image *im) {
             uint16_t a=wk_u16(im,br);
             /* iOS 7: `mov rE,#EPERM; ...; tst.w rF,#1; beq out`, patched to a NOP. */
             int early=0;
-            for(size_t q=p>=code.start+12?p-12:code.start;q<p;q+=2) early|=wj_movs1(im,q);
+            /* A `movs rF,#1` feeding the test itself is not the EPERM setup. */
+            for(size_t q=p>=code.start+12?p-12:code.start;q<p;q+=2)
+                early|=wj_movs1(im,q) && wj_movs1_rd(im,q)!=f;
             int nopped=a==0xbf00 || (a==0xf3af && wk_u16(im,br+2)==0x8000);
             if(early && ((wj_cond(im,br,0,&to) && to>br) || nopped)) {
                 fall=br;

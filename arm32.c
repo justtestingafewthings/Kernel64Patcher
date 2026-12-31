@@ -204,12 +204,26 @@ static size_t wk_function(const struct wk_image *im,size_t ref) {
     }
     return SIZE_MAX;
 }
+/* ARMv6 has no Thumb-2: nop (bf00) and nop.w (f3af 8000) are undefined there, so use mov r8,r8. */
+static const unsigned char *wk_armv6_nops(const struct wk_image *im,const unsigned char *bytes,size_t n,unsigned char *out) {
+    if(im->subtype!=6) return bytes;
+    uint16_t h0=(uint16_t)(bytes[0]|bytes[1]<<8),h1=n==4?(uint16_t)(bytes[2]|bytes[3]<<8):0;
+    int wide=(h0&0xf800)>=0xe800;
+    if(n==2 && h0==0xbf00) h0=0x46c0;
+    else if(n==4 && h0==0xf3af && h1==0x8000) h0=h1=0x46c0;
+    else if(n==4 && h1==0xbf00 && (h0==0xbf00 || !wide)) { if(h0==0xbf00) h0=0x46c0; h1=0x46c0; }
+    else return bytes;
+    out[0]=(unsigned char)h0; out[1]=(unsigned char)(h0>>8);
+    out[2]=(unsigned char)h1; out[3]=(unsigned char)(h1>>8);
+    return out;
+}
 static int wk_add(const struct wk_image *im,const char *name,size_t p,const unsigned char *bytes,size_t n) {
     if (p==SIZE_MAX || p>im->len || n>im->len-p || !n || n>4 || (p&1)) return -1;
     int executable=0;
     for(size_t i=0;i<im->nmodules;i++) if(wk_in(im->modules[i].text,p,n)) executable=1;
     if(!executable) return -1;
-    return kp_add(p,wk_va(im,p),bytes,n,name,0);
+    unsigned char v6[4];
+    return kp_add(p,wk_va(im,p),wk_armv6_nops(im,bytes,n,v6),n,name,0);
 }
 static int wk_data_u32(const struct wk_image *im,const char *name,size_t p,uint32_t value) {
     if(p==SIZE_MAX || p>im->len || im->len-p<4 || wk_va(im,p)==0) return -1;

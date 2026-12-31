@@ -1124,6 +1124,26 @@ static int wk_failure(struct wk_image *im,const char *anchor,const char *name,in
 #include "ppn_pools.c"
 #include "nor_read.c"
 #include "nor_image.c"
+/* serial_getc: if(!uart_initted || !gPESF->rr0()) return -1; return gPESF->rd0(); */
+static int wk_serial_getc_zero(const struct wk_image *im) {
+    static const struct { uint32_t w,mask; } body[]={
+        {0xe92d4090,~0u},{0xe28d7004,~0u},{0xe59f3000,0xfffff000},{0xe5933000,~0u},{0xe3530000,~0u},
+        {0x1a000001,~0u},{0xe3e00000,~0u},{0xe8bd8090,~0u},{0xe59f4000,0xfffff000},{0xe5943000,~0u},
+        {0xe5933010,~0u},{0xe12fff33,~0u},{0xe3500000,~0u},{0x0afffff7,~0u},{0xe5943000,~0u},{0xe5933014,~0u}};
+    const size_t n=sizeof(body)/sizeof(*body);
+    struct wk_range text=im->modules[0].text;
+    size_t found=SIZE_MAX;
+    for(size_t p=text.start;p+n*4<=text.end;p+=4) {
+        size_t i=0;
+        while(i<n && (read_le32(im->b+p+i*4)&body[i].mask)==body[i].w) i++;
+        if(i<n) continue;
+        if(found!=SIZE_MAX) return kp_unsupported("More than one serial_getc candidate");
+        found=p;
+    }
+    if(found==SIZE_MAX) return kp_unsupported("Cannot find serial_getc");
+    static const unsigned char mov_r0_0[]={0x00,0x00,0xa0,0xe3};
+    return wk_add(im,"serial_getc returns 0",found+24,mov_r0_0,4);
+}
 #include "arm32_jb.c"
 
 /* APFS rejects a root mount unless current_proc() is kernproc:
@@ -1364,6 +1384,7 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
         case KP_PPN_REFORMAT:rc=wk_ppn_reformat(&im);break;
         case KP_NOR_READ_BRIDGE:rc=wk_nor_read_bridge(&im);break;
         case KP_NOR_IMAGE_VALIDATION:rc=wk_nor_image_validation(&im);break;
+        case KP_SERIAL_GETC_ZERO:rc=wk_serial_getc_zero(&im);break;
         case KP_NVRAM_KERNEL_ONLY:rc=wk_nvram(&im);break;
         case KP_DEBUGGER:rc=wk_debugger(&im);break;
         case KP_AMFI_GET_OUT_OF_MY_WAY:rc=wk_amfi_get_out_of_my_way(&im);break;

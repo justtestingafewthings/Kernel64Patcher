@@ -1123,6 +1123,7 @@ static int wk_failure(struct wk_image *im,const char *anchor,const char *name,in
 #include "nand.c"
 #include "ppn_pools.c"
 #include "nor_read.c"
+#include "nor_image.c"
 #include "arm32_jb.c"
 
 /* APFS rejects a root mount unless current_proc() is kernproc:
@@ -1362,6 +1363,7 @@ static int patch_arm32_kernel(unsigned char *buf,size_t len,uint64_t selection) 
         case KP_PPN_POOLS:rc=wk_ppn_pools(&im);break;
         case KP_PPN_REFORMAT:rc=wk_ppn_reformat(&im);break;
         case KP_NOR_READ_BRIDGE:rc=wk_nor_read_bridge(&im);break;
+        case KP_NOR_IMAGE_VALIDATION:rc=wk_nor_image_validation(&im);break;
         case KP_NVRAM_KERNEL_ONLY:rc=wk_nvram(&im);break;
         case KP_DEBUGGER:rc=wk_debugger(&im);break;
         case KP_AMFI_GET_OUT_OF_MY_WAY:rc=wk_amfi_get_out_of_my_way(&im);break;
